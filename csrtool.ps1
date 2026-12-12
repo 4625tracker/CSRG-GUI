@@ -333,6 +333,13 @@ function Invoke-NewCsr {
         # 非 RSA 密钥本来就只能走 .NET 后端, 私钥必须落盘; 没给 -KeyOut 就按 CSR 名派生
         $keyFile = Resolve-TargetPath ([System.IO.Path]::ChangeExtension($outFile, '.key')) -Force:(Test-Opt @('force'))
     }
+    # 用途与密钥类型的硬性冲突: 智能卡登录要 RSA, keyEncipherment/dataEncipherment 在 EC 上没有意义
+    foreach ($oid in $ekuList) {
+        if (-not (Test-EkuAllowedForKeyType $oid $keyType)) { throw (Get-CertText 'err.use.keytype' $oid (Get-KeyTypeDisplayName $keyType)) }
+    }
+    foreach ($kuName in $kuList) {
+        if (-not (Test-KeyUsageAllowedForKeyType $kuName $keyType)) { throw (Get-CertText 'err.use.keytype' $kuName (Get-KeyTypeDisplayName $keyType)) }
+    }
     if ($backend -eq 'dotnet' -and $keyFile -eq '') {
         throw (Get-CertText 'cli.param.missing' '-KeyOut (required with the dotnet backend)')
     }

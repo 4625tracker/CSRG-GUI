@@ -369,6 +369,16 @@ foreach ($target in $targets) {
         return ($r.Code -eq 0 -and (Test-Path $csr) -and (Test-Path $derived))
     }
 
+    Check 'usages that need RSA are rejected for ECDSA' {
+        $mix = Join-Path $tmp 'ekumix.csr'
+        $r1 = Invoke-Cli @('new-csr', '-CN', 'ekumix.example.com', '-KeyType', 'ecdsa', '-Eku', '1.3.6.1.4.1.311.20.2.2', '-Out', $mix, '-Force')
+        $r2 = Invoke-Cli @('new-csr', '-CN', 'ekumix.example.com', '-KeyType', 'ecdsa', '-KeyUsage', 'keyEncipherment', '-Out', $mix, '-Force')
+        $r3 = Invoke-Cli @('new-csr', '-CN', 'ekuok.example.com', '-KeyType', 'ecdsa', '-Eku', '1.3.6.1.5.5.7.3.1', '-Out', $mix, '-Force')
+        return (($r1.Code -ne 0) -and ($r1.Output -match '(?i)cannot be used|不能配合') -and
+                ($r2.Code -ne 0) -and ($r2.Output -match '(?i)cannot be used|不能配合') -and
+                ($r3.Code -eq 0) -and (Test-Path $mix))
+    }
+
     Check 'new-csr explains when a post-quantum type is unavailable' {
         # 两种运行时都可能跑这个用例: 支持 ML-DSA 的 (PS7.6+) 应该出文件;
         # 不支持的 (PS 5.1) 必须给出"不可用"的说明, 而不是原始异常。

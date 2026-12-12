@@ -14,7 +14,7 @@ if (-not (Get-Command Get-CertText -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'CertI18n.ps1')
 }
 
-$script:CertToolVersion = '2.4.1'
+$script:CertToolVersion = '2.5.0'
 
 # ------------------------------------------------------------
 #  平台 / 运行时探测
@@ -365,6 +365,49 @@ $script:KeyUsageDefs = @(
     @{ Name = 'encipherOnly';      Bit = 7 },
     @{ Name = 'decipherOnly';      Bit = 8 }
 )
+
+# ------------------------------------------------------------
+#  用途 (EKU / KeyUsage) 与密钥类型的兼容性
+#  只列"事实上用不了"的组合, 其余一律允许:
+#   - 智能卡登录 1.3.6.1.4.1.311.20.2.2: Windows 的 smart card logon 走 RSA
+#   - keyEncipherment / dataEncipherment: RFC 5480 规定 EC 密钥不能用于加密
+# ------------------------------------------------------------
+$script:EkuKeyTypeRules = @{
+    '1.3.6.1.4.1.311.20.2.2' = @('rsa')
+}
+$script:KeyUsageKeyTypeRules = @{
+    'keyEncipherment'  = @('rsa')
+    'dataEncipherment' = @('rsa')
+}
+
+function Get-EkuAllowedKeyTypes {
+    <# 返回该 EKU 允许的密钥类型; $null 表示不限制 #>
+    param([string]$Oid)
+    $o = ([string]$Oid).Trim()
+    if ($script:EkuKeyTypeRules.ContainsKey($o)) { return $script:EkuKeyTypeRules[$o] }
+    return $null
+}
+
+function Get-KeyUsageAllowedKeyTypes {
+    param([string]$Name)
+    $n = [string]$Name
+    if ($script:KeyUsageKeyTypeRules.ContainsKey($n)) { return $script:KeyUsageKeyTypeRules[$n] }
+    return $null
+}
+
+function Test-EkuAllowedForKeyType {
+    param([string]$Oid, [string]$KeyType)
+    $allow = Get-EkuAllowedKeyTypes $Oid
+    if (-not $allow) { return $true }
+    return ($allow -contains ([string]$KeyType))
+}
+
+function Test-KeyUsageAllowedForKeyType {
+    param([string]$Name, [string]$KeyType)
+    $allow = Get-KeyUsageAllowedKeyTypes $Name
+    if (-not $allow) { return $true }
+    return ($allow -contains ([string]$KeyType))
+}
 
 function Get-KeyUsageNameList {
     return @($script:KeyUsageDefs | ForEach-Object { $_.Name })

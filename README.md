@@ -66,6 +66,7 @@ comparing public keys against every container on the machine.
   When the folder contains PFX files the GUI asks for the password once
   (`-Password` on the CLI). `-DryRun` prints the plan
   and writes nothing. In the GUI: **Tools → Batch renew (whole folder)…**.
+- **Usages grey out with the key type (new)** — after choosing ECDSA or a post-quantum type, usages that need RSA (smart card logon) or an encipherment bit are disabled and unchecked; the CLI rejects them with a clear error.
 - **Key types (new)** — besides RSA you can pick ECDSA (P-256 / P-384 / P-521), ML-DSA, SLH-DSA and composite algorithms; choose with -KeyType / -Curve / -Pqc. Non-RSA keys switch to the .NET backend and are written as PKCS#8.
 - **Merge / split**
   - certificate + local private key → PFX

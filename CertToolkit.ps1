@@ -299,6 +299,43 @@ function Get-SelectedKeyUsages {
     return $out
 }
 
+function Update-EkuAvailability {
+    <# 选了 ECDSA / 后量子之后, 与密钥类型不兼容的用途灰掉并取消勾选。
+       返回被取消的用途名 (供续期回填时记日志)。 #>
+    $kt = (Get-SelectedKeyParams).KeyType
+    $dropped = @()
+    foreach ($def in $script:EkuDefs) {
+        $cb = $script:Ctl.EkuChecks[$def.Oid]
+        if (-not $cb) { continue }
+        $ok = Test-EkuAllowedForKeyType $def.Oid $kt
+        $cb.Enabled = $ok
+        $cb.ForeColor = if ($ok) { [System.Drawing.SystemColors]::ControlText } else { [System.Drawing.Color]::Gray }
+        if (-not $ok) {
+            if ($cb.Checked) { $dropped += (Get-CertText $def.Key) }
+            $cb.Checked = $false
+        }
+    }
+    return $dropped
+}
+
+function Update-KeyUsageAvailability {
+    <# 同理: EC / 后量子密钥不能加密, 对应位灰掉 #>
+    $kt = (Get-SelectedKeyParams).KeyType
+    $dropped = @()
+    foreach ($name in $script:KeyUsageNames) {
+        $cb = $script:Ctl.KuChecks[$name]
+        if (-not $cb) { continue }
+        $ok = Test-KeyUsageAllowedForKeyType $name $kt
+        $cb.Enabled = $ok
+        $cb.ForeColor = if ($ok) { [System.Drawing.SystemColors]::ControlText } else { [System.Drawing.Color]::Gray }
+        if (-not $ok) {
+            if ($cb.Checked) { $dropped += (Get-CertText ('keyusage.' + $name)) }
+            $cb.Checked = $false
+        }
+    }
+    return $dropped
+}
+
 function Test-PortableMode {
     $cb = $script:Ctl.cbPortable
     return ($cb -and $cb.Checked)
@@ -488,6 +525,8 @@ function Reset-CsrForm {
     }
     $script:Ctl.cbKeyType.SelectedIndex = 0
     Update-KeyDetailItems
+    $null = Update-EkuAvailability
+    $null = Update-KeyUsageAvailability
     $script:Ctl.cbHash.SelectedIndex = 0
     $script:Ctl.cbExport.Checked = $true
     $script:Ctl.cbMachine.Checked = $false
@@ -594,6 +633,12 @@ function Import-CertToCsrForm {
     if ($ktIdx -lt 0) { $ktIdx = 0 }
     $script:Ctl.cbKeyType.SelectedIndex = $ktIdx
     Update-KeyDetailItems
+    $droppedUse = @()
+    $droppedUse += (Update-EkuAvailability)
+    $droppedUse += (Update-KeyUsageAvailability)
+    if ($droppedUse.Count -gt 0) {
+        Write-Log -Box $script:Ctl.log1 -Text (Get-CertText 'renew.log.dropped' ($droppedUse -join ', ') $prof.Label) -Color 'DarkGoldenrod'
+    }
 
     $kt = $ktNames[$ktIdx]
     $detail = ''
@@ -1503,7 +1548,11 @@ function New-MainForm {
     $grpKey.Controls.Add((New-Hint (Get-CertText 'csr.hint.portable') 360 78 310 $fontSmall))
 
     $script:Ctl.cbKeyType.Add_SelectedIndexChanged({
-        try { Update-KeyDetailItems } catch { }
+        try {
+            Update-KeyDetailItems
+            $null = Update-EkuAvailability
+            $null = Update-KeyUsageAvailability
+        } catch { }
     })
 
     # certreq 不可用时只能走可移植模式
@@ -2161,10 +2210,23 @@ function Invoke-GuiSelfTest {
 
         $script:Ctl.cbKeyType.SelectedIndex = 0
         Update-KeyDetailItems
+        $null = Update-EkuAvailability
+        $null = Update-KeyUsageAvailability
         $kpRsa = Get-SelectedKeyParams
         $rsaItems = @($script:Ctl.cbKeyDetail.Items | ForEach-Object { [string]$_ })
         Add-Result (($kpRsa.KeyType -eq 'rsa') -and ($kpRsa.Label -eq 'RSA 2048-bit') -and
                     ($rsaItems -contains '4096')) 'key type: switching back restores RSA sizes'
+
+        $script:Ctl.cbKeyType.SelectedIndex = 1
+        $scCheck = $script:Ctl.EkuChecks['1.3.6.1.4.1.311.20.2.2']
+        $keCheck = $script:Ctl.KuChecks['keyEncipherment']
+        
+Add-Result ((-not $scCheck.Enabled) -and (-not $scCheck.Checked) -and (-not $keCheck.Enabled) -and
+        
+            $script:Ctl.EkuChecks['1.3.6.1.5.5.7.3.2'].Enabled) 'usages that need RSA are disabled for ECDSA'
+        $script:Ctl.cbKeyType.SelectedIndex = 0
+        
+Add-Result ($scCheck.Enabled -and $keCheck.Enabled) 'usages come back when RSA is chosen'
     } catch {
         Add-Result $false ('unexpected error: ' + $_.Exception.Message)
     } finally {

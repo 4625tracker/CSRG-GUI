@@ -421,6 +421,19 @@ Check 'profile survives a PEM round-trip' {
             $p.Thumbprint -eq $cert.Thumbprint -and -not $p.HasPrivateKey)
 }
 
+Check 'usage rules follow the key type' {
+    $smartcard = '1.3.6.1.4.1.311.20.2.2'
+    $ok = (Test-EkuAllowedForKeyType $smartcard 'rsa') -and
+          (-not (Test-EkuAllowedForKeyType $smartcard 'ecdsa')) -and
+          (-not (Test-EkuAllowedForKeyType $smartcard 'mldsa')) -and
+          (Test-EkuAllowedForKeyType '1.3.6.1.5.5.7.3.1' 'ecdsa') -and
+          (Test-KeyUsageAllowedForKeyType 'keyEncipherment' 'rsa') -and
+          (-not (Test-KeyUsageAllowedForKeyType 'keyEncipherment' 'ecdsa')) -and
+          (-not (Test-KeyUsageAllowedForKeyType 'dataEncipherment' 'slhdsa')) -and
+          (Test-KeyUsageAllowedForKeyType 'digitalSignature' 'ecdsa')
+    return $ok
+}
+
 Check 'nearest key size rounds up to a supported value' {
     return ((Get-NearestKeySize 1024) -eq 2048 -and
             (Get-NearestKeySize 2048) -eq 2048 -and
