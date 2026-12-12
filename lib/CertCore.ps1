@@ -14,7 +14,7 @@ if (-not (Get-Command Get-CertText -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'CertI18n.ps1')
 }
 
-$script:CertToolVersion = '2.4.0'
+$script:CertToolVersion = '2.4.1'
 
 # ------------------------------------------------------------
 #  平台 / 运行时探测
@@ -936,8 +936,10 @@ function ConvertTo-EcPkcs8 {
 }
 
 function ConvertFrom-EcPrivateKeySec1 {
-    <# SEC1 DER -> ECDsa 实例 (读回 .key 文件时用) #>
-    param([byte[]]$Der)
+    <# SEC1 DER -> ECDsa 实例 (读回 .key 文件时用)。
+       注意: 放进 PKCS#8 时, .NET 常把曲线的 [0] parameters 省掉 (外层 algId 里已有),
+       这时靠 -Curve 传进来, 不然会误判成"不认识的曲线"。 #>
+    param([byte[]]$Der, [string]$Curve = '')
     $pos = 0
     $seq = Read-DerElement $Der ([ref]$pos)
     if ($seq.Tag -ne 0x30) { throw (Get-CertText 'err.key.unreadable' '') }
@@ -968,6 +970,7 @@ function ConvertFrom-EcPrivateKeySec1 {
             }
         }
     }
+    if ($curveName -eq '') { $curveName = ([string]$Curve).Trim() }
     if ($curveName -eq '') { throw (Get-CertText 'err.curve.unknown' '') }
 
     $parms = New-Object System.Security.Cryptography.ECParameters
@@ -1091,7 +1094,7 @@ function ConvertFrom-Pkcs8EcPrivateKey {
     $curve = ConvertFrom-EcOidToCurve $curveOid
     if ($curve -eq '') { throw (Get-CertText 'err.curve.unknown' $curveOid) }
     $oct = Read-DerElement $seq.Value ([ref]$p)
-    $ec = ConvertFrom-EcPrivateKeySec1 $oct.Value
+    $ec = ConvertFrom-EcPrivateKeySec1 $oct.Value $curve
     return [PSCustomObject]@{
         KeyType = 'ecdsa'; Key = $ec; KeySize = [int]($curve -replace '^P', '')
         Label = ('ECDSA P-' + ($curve -replace '^P', '')); Curve = $curve; PqcAlgorithm = ''
