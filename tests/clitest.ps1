@@ -268,17 +268,15 @@ foreach ($target in $targets) {
         return ($s -notmatch '2\.5\.29\.15' -and $s -match '2\.5\.29\.17')
     }
 
-    if (Test-CertReqAvailable) {
-        Check 'new-csr switches to the .NET backend for key usage' {
-            # certreq 的 INF 写不了 2.5.29.15, 不带 -KeyOut 时必须自动换成 .NET 并把私钥落盘
-            $csr = Join-Path $tmp ('kuauto_' + $target.Name + '.csr')
-            $r = Invoke-Cli @('new-csr', '-CN', 'kuauto.example.com', '-KeyUsage', 'digitalSignature',
-                              '-Out', $csr, '-Force')
-            if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
-            $keyAuto = [System.IO.Path]::ChangeExtension($csr, '.key')
-            $s = Get-CsrSummaryFromFile $csr
-            return ($s -match '2\.5\.29\.15' -and (Test-Path -LiteralPath $keyAuto))
-        }
+    # certreq 的 INF 写不了 2.5.29.15: 无论有没有 certreq, 都要自动走 .NET 并把私钥落盘
+    Check 'new-csr switches to the .NET backend for key usage' {
+        $csr = Join-Path $tmp ('kuauto_' + $target.Name + '.csr')
+        $r = Invoke-Cli @('new-csr', '-CN', 'kuauto.example.com', '-KeyUsage', 'digitalSignature',
+                          '-Out', $csr, '-Force')
+        if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
+        $keyAuto = [System.IO.Path]::ChangeExtension($csr, '.key')
+        $s = Get-CsrSummaryFromFile $csr
+        return ($s -match '2\.5\.29\.15' -and (Test-Path -LiteralPath $keyAuto))
     }
 
     Check 'renew -CN overrides only the common name' {
