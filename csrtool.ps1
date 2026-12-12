@@ -281,11 +281,11 @@ function Invoke-NewCsr {
     if (@('auto', 'dotnet', 'certreq') -notcontains $backend) {
         throw (Get-CertText 'cli.param.invalid' '-Backend' $backend)
     }
-    if ($backend -eq 'certreq' -and -not (Test-CertReqAvailable)) {
+    if ($backend -eq 'certreq' -and -not (Test-CertReqUsable)) {
         throw (Get-CertText 'cli.csr.certreq.only')
     }
     if ($backend -eq 'auto') {
-        if ($keyFile -ne '' -or -not (Test-CertReqAvailable)) { $backend = 'dotnet' }
+        if ($keyFile -ne '' -or -not (Test-CertReqUsable)) { $backend = 'dotnet' }
         else { $backend = 'certreq' }
     }
     if ($backend -eq 'certreq' -and $keyFile -ne '') {

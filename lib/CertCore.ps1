@@ -667,6 +667,15 @@ function Test-CsrBackendAvailable {
     return [bool]('System.Security.Cryptography.X509Certificates.CertificateRequest' -as [type])
 }
 
+# certreq 只存在于 Windows, 而 lib/CertWindows.ps1 也只在 Windows 上加载。
+# 所以在跨平台代码里直接写 Test-CertReqAvailable 是错的 —— Linux 上会报
+# "The term 'Test-CertReqAvailable' is not recognized"(2.3.0 的 CI 就栽在这里)。
+# 想知道能不能用 certreq, 一律走这个函数。
+function Test-CertReqUsable {
+    if (-not (Get-Command Test-CertReqAvailable -ErrorAction SilentlyContinue)) { return $false }
+    try { return [bool](Test-CertReqAvailable) } catch { return $false }
+}
+
 function New-CsrRequest {
     param(
         [hashtable]$Fields,

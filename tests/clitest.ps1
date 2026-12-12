@@ -268,6 +268,13 @@ foreach ($target in $targets) {
         return ($s -notmatch '2\.5\.29\.15' -and $s -match '2\.5\.29\.17')
     }
 
+    # certreq 只在 Windows 存在: 跨平台代码必须走 Test-CertReqUsable,
+    # 直接调用 Test-CertReqAvailable 在 Linux 上会炸(2.3.0 的 CI 就是栽在这)。
+    Check 'certreq availability is probed portably' {
+        $v = Test-CertReqUsable
+        return ($null -ne $v -and $v -is [bool])
+    }
+
     # certreq 的 INF 写不了 2.5.29.15: 无论有没有 certreq, 都要自动走 .NET 并把私钥落盘
     Check 'new-csr switches to the .NET backend for key usage' {
         $csr = Join-Path $tmp ('kuauto_' + $target.Name + '.csr')
