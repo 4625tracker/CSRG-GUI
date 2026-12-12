@@ -293,14 +293,16 @@ function Invoke-NewCsr {
     }
     # certreq 的 INF 里没法编码 2.5.29.15 (实测 {text}/{hex}/{octet} 都被丢弃),
     # 所以一旦要写密钥用法, 只能走 .NET 后端 —— 私钥也就必须落盘。
-    if ($kuList.Count -gt 0 -and $backend -eq 'certreq') {
-        if ((Get-Opt @('backend')) -ne '') { throw (Get-CertText 'cli.keyusage.certreq') }
-        $backend = 'dotnet'
-        if ($keyFile -eq '') {
-            $keyFile = [System.IO.Path]::ChangeExtension($outFile, '.key')
-            $keyFile = Resolve-TargetPath $keyFile -Force:(Test-Opt @('force'))
+    # 没给 -KeyOut 时按 <输出名>.key 自动派生, 不然这个选项就用不了。
+    if ($kuList.Count -gt 0) {
+        if ($backend -eq 'certreq') {
+            if ((Get-Opt @('backend')) -ne '') { throw (Get-CertText 'cli.keyusage.certreq') }
+            $backend = 'dotnet'
+            Write-Line (Get-CertText 'cli.csr.keyusage.dotnet') 'DarkYellow'
         }
-        Write-Line (Get-CertText 'cli.csr.keyusage.dotnet') 'DarkYellow'
+        if ($keyFile -eq '') {
+            $keyFile = Resolve-TargetPath ([System.IO.Path]::ChangeExtension($outFile, '.key')) -Force:(Test-Opt @('force'))
+        }
     }
     if ($backend -eq 'dotnet' -and $keyFile -eq '') {
         throw (Get-CertText 'cli.param.missing' '-KeyOut (required with the dotnet backend)')
