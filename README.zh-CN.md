@@ -1,4 +1,4 @@
-# 证书工具箱 Certificate Toolkit
+﻿# 证书工具箱 Certificate Toolkit
 
 [![tests](https://github.com/4625tracker/CSRG-GUI/actions/workflows/tests.yml/badge.svg)](https://github.com/4625tracker/CSRG-GUI/actions/workflows/tests.yml)
 
@@ -57,6 +57,7 @@
   典型组合：TLS 服务器 = 数字签名 + 密钥加密；客户端认证 = 数字签名。
   `keyAgreement` 必须搭配「密钥协商」才符合 RFC 5280，
   工具会自动补齐并拒绝 `encipherOnly` / `decipherOnly` 单独出现。
+- **密钥类型（新）** —— 除 RSA 外还能选 ECDSA（P-256 / P-384 / P-521）、ML-DSA、SLH-DSA 与复合算法；-KeyType / -Curve / -Pqc 指定，非 RSA 自动改用 .NET 后端并写出 PKCS#8 私钥。
 - **合并 / 拆解**
   - 证书 + 本机私钥 → PFX
   - 证书 + 私钥文件 → PFX

@@ -348,6 +348,35 @@ foreach ($target in $targets) {
         return ($r.Output -match '(?i)password|密码')
     }
 
+    Check 'new-csr makes an ECDSA request and key' {
+        $csr = Join-Path $tmp 'ec.csr'
+        $key = Join-Path $tmp 'ec-key.pem'
+        $r = Invoke-Cli @('new-csr', '-CN', 'ec.cli.example.com', '-KeyType', 'ecdsa', '-Curve', 'P384',
+                          '-Out', $csr, '-KeyOut', $key, '-Force')
+        if ($r.Code -ne 0 -or -not (Test-Path $csr) -or -not (Test-Path $key)) { return $false }
+        $keyText = [System.IO.File]::ReadAllText($key)
+        # ECDSA 私钥不能是 RSA PRIVATE KEY; CSR 也要能解析出主题
+        if ($keyText -match 'RSA PRIVATE KEY') { return $false }
+        $summary = Get-CsrSummaryFromFile $csr
+        return ($summary -match 'CN=ec\.cli\.example\.com')
+    }
+
+    Check 'new-csr accepts an ECDSA alias for -KeyType' {
+        $csr = Join-Path $tmp 'ec2.csr'
+        $r = Invoke-Cli @('new-csr', '-CN', 'ec2.cli.example.com', '-KeyType', 'ECC', '-Curve', 'P256', '-Out', $csr, '-Force')
+        # 没给 -KeyOut 时非 RSA 类型必须自己派生私钥名, 否则文件就丢了
+        $derived = [System.IO.Path]::ChangeExtension($csr, '.key')
+        return ($r.Code -eq 0 -and (Test-Path $csr) -and (Test-Path $derived))
+    }
+
+    Check 'new-csr explains when a post-quantum type is unavailable' {
+        # 两种运行时都可能跑这个用例: 支持 ML-DSA 的 (PS7.6+) 应该出文件;
+        # 不支持的 (PS 5.1) 必须给出"不可用"的说明, 而不是原始异常。
+        $pq = Join-Path $tmp 'pq.csr'
+        $r = Invoke-Cli @('new-csr', '-CN', 'pq.cli.example.com', '-KeyType', 'mldsa', '-Out', $pq, '-Force')
+        if ($r.Code -eq 0) { return (Test-Path $pq) }
+        return ($r.Output -match '(?i)not available|not supported|不受支持|无法|不支持')
+    }
     Check 'english mode renders english text' {
         $r = Invoke-Cli @('-Language', 'en', 'info', '-Cert', $certFile)
         return ($r.Code -eq 0 -and $r.Output -match 'Subject')

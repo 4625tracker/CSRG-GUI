@@ -585,7 +585,104 @@ Check 'every key usage has zh and en text' {
 # ------------------------------------------------------------
 #  编码规则 (这个项目踩过的坑, 必须由测试守住)
 # ------------------------------------------------------------
-Write-Host '[10] file encodings' -ForegroundColor Cyan
+Write-Host '[10] key types (ECDSA / post-quantum)' -ForegroundColor Cyan
+
+Check 'key type names resolve from common spellings' {
+    $ok = @(
+        (Resolve-KeyType 'RSA') -eq 'rsa'
+        (Resolve-KeyType 'ec') -eq 'ecdsa'
+        (Resolve-KeyType 'ECDSA') -eq 'ecdsa'
+        (Resolve-KeyType 'ML-DSA') -eq 'mldsa'
+        (Resolve-KeyType 'dilithium') -eq 'mldsa'
+        (Resolve-KeyType 'sphincsplus') -eq 'slhdsa'
+        (Resolve-KeyType 'hybrid') -eq 'composite'
+        (Resolve-KeyType '') -eq 'rsa'
+    )
+    $bad = 0
+    try { $null = Resolve-KeyType 'magic' } catch { $bad = 1 }
+    return (($ok -notcontains $false) -and $bad -eq 1)
+}
+
+Check 'ECDSA curve names and OIDs map both ways' {
+    $ok = @(
+        (ConvertTo-EcCurveName 'secp384r1') -eq 'P384'
+        (ConvertTo-EcCurveName '521') -eq 'P521'
+        (ConvertTo-EcCurveName '') -eq 'P256'
+        (ConvertFrom-EcCurveToOid 'P256') -eq '1.2.840.10045.3.1.7'
+        (ConvertFrom-EcOidToCurve '1.3.132.0.34') -eq 'P384'
+        (ConvertFrom-EcOidToCurve '1.3.132.0.35') -eq 'P521'
+    )
+    return ($ok -notcontains $false)
+}
+
+Check 'ECDSA key exports and re-imports its private key' {
+    $ki = New-CsrKey -KeyType 'ecdsa' -Curve 'P384'
+    try {
+        $pem = Export-CsrKeyText $ki 'Pkcs8'
+        $back = ConvertFrom-PemPrivateKeyAny $pem
+        return ($ki.Label -eq 'ECDSA P-384' -and $ki.KeySize -eq 384 -and
+                $back.KeyType -eq 'ecdsa' -and $back.KeySize -eq 384)
+    } finally {
+        try { $ki.Key.Dispose() } catch { }
+    }
+}
+
+Check 'ECDSA CSR is signed with the curve key and carries SAN' {
+    $ki = New-CsrKey -KeyType 'ecdsa' -Curve 'P256'
+    try {
+        $req = New-CsrRequest -Fields @{ CN = 'ec.example.com'; O = 'Test' } `
+                  -SanEntries @('dns=ec.example.com') -KeyInfo $ki
+        $summary = Get-CsrSummaryText $req.Der
+        $pos = 0
+        $outer = Read-DerElement $req.Der ([ref]$pos)
+        return ($outer.Tag -eq 0x30 -and $req.KeyType -eq 'ecdsa' -and
+                $summary -match 'CN=ec\.example\.com' -and $summary -match '2\.5\.29\.17')
+    } finally {
+        try { $ki.Key.Dispose() } catch { }
+    }
+}
+
+Check 'ECDSA certificate reports its curve back' {
+    $ki = New-CsrKey -KeyType 'ecdsa' -Curve 'P384'
+    try {
+        $dn = [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new(
+                  [byte[]](New-DistinguishedNameDer @{ CN = 'ec-cert.example.com' }))
+        $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                  $dn, $ki.Key, [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+        $cert = $req.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddDays(30))
+        $info = Get-CertKeyInfo $cert
+        $mismatch = $false
+        $other = New-CsrKey -KeyType 'ecdsa' -Curve 'P256'
+        try { $mismatch = -not (Test-KeyInfoMatchesCert -Cert $cert -KeyInfo $other) } finally { $other.Key.Dispose() }
+        return ($info.KeyType -eq 'ecdsa' -and $info.Curve -eq 'P384' -and
+                (Test-KeyInfoMatchesCert -Cert $cert -KeyInfo $ki) -and $mismatch)
+    } finally {
+        try { $ki.Key.Dispose() } catch { }
+    }
+}
+
+Check 'post-quantum types report platform support honestly' {
+    # .NET Framework (PS 5.1) 上这些类型根本不存在; .NET 10+ 才有。
+    $hasMlDsa = Test-KeyTypeSupported 'mldsa'
+    if (-not $hasMlDsa) {
+        $threw = $false
+        try { $null = New-CsrKey -KeyType 'mldsa' } catch { $threw = $true }
+        # 类型不存在时也必须给出可读提示, 不能抛 NullReference 之类的怪错
+        return $threw
+    }
+    $ki = New-CsrKey -KeyType 'mldsa' -PqcAlgorithm 'ML-DSA-65'
+    try {
+        $req = New-CsrRequest -Fields @{ CN = 'pq.example.com' } -KeyInfo $ki
+        $pem = Export-CsrKeyText $ki 'Pkcs8'
+        $back = ConvertFrom-PemPrivateKeyAny $pem
+        return ($ki.Label -eq 'ML-DSA-65' -and $req.KeyType -eq 'mldsa' -and
+                $req.Der.Length -gt 1000 -and $back.KeyType -eq 'mldsa')
+    } finally {
+        try { $ki.Key.Dispose() } catch { }
+    }
+}
+
+Write-Host '[11] file encodings' -ForegroundColor Cyan
 
 Check 'every .ps1 is UTF-8 with BOM' {
     $bad = @()

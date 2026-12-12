@@ -152,6 +152,29 @@
       pwsh ./csrtool.ps1 renew -Cert nas.pfx -Password 口令 -CN nas2.example.com -Out ./nas2.req -KeyOut ./nas2.key
 
 --------------------------------------------------------------
+密钥类型: RSA / ECDSA / 后量子        ★2.4.0 新增★
+
+标签页 1「密钥」组的第一项是密钥类型, 右边的下拉框随类型变化:
+
+  RSA       位数 2048 / 3072 / 4096
+  ECDSA     曲线 P-256 / P-384 / P-521
+  ML-DSA    后量子签名 (原 Dilithium), ML-DSA-44 / 65 / 87
+  SLH-DSA   后量子哈希签名 (原 SPHINCS+), 12 种参数
+  复合      后量子 + 传统算法混合, 6 种组合
+
+两条硬性限制, 界面自己处理, 不用记:
+  1. certreq 只能生成 RSA 申请。选了 ECDSA / 后量子就自动切到 .NET 后端,
+     私钥写到 CSR 同名的 .key 里, 不进任何证书存储。
+  2. 后量子要 PowerShell 7.6+ / .NET 10 以上; Windows PowerShell 5.1 上没有这些
+     类型, 选到会直接提示「不可用」, 不会留下半成品文件。SLH-DSA / 复合算法
+     还需要底层 OpenSSL 支持, 装不上时同样只报错、不落盘。
+
+命令行:
+  .\csrtool.ps1 new-csr -CN ec.example.com -KeyType ecdsa -Curve P384 -Out ec.csr
+  .\csrtool.ps1 new-csr -CN pq.example.com -KeyType mldsa -Pqc ML-DSA-65 -Out pq.csr
+  -KeyType rsa(默认) / ecdsa / mldsa / slhdsa / composite; -Curve P256/P384/P521;
+  -Pqc 省略时取该类型第一项; 非 RSA 不给 -KeyOut 时自动用 <CSR名>.key。
+
   批量续期:  整个文件夹一次做完     ★2.2.0 新增★
 --------------------------------------------------------------
 

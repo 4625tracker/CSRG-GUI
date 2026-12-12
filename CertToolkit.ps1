@@ -334,16 +334,85 @@ function New-UiFont {
     return [System.Windows.Forms.Control]::DefaultFont
 }
 
+function Get-SelectedKeyType {
+    <# 下拉框显示的是给人看的名字 (可翻译), 这里按索引换回内部名 #>
+    $names = @('rsa', 'ecdsa', 'mldsa', 'slhdsa', 'composite')
+    $cb = $script:Ctl.cbKeyType
+    if (-not $cb -or $cb.SelectedIndex -lt 0 -or $cb.SelectedIndex -ge $names.Count) { return 'rsa' }
+    return $names[$cb.SelectedIndex]
+}
+
+function Update-KeyDetailItems {
+    <# 密钥类型一变, 右边的下拉框就换成对应的东西:
+       RSA -> 位数 / ECDSA -> 曲线 / 后量子 -> 算法名 #>
+    $cbType = $script:Ctl.cbKeyType
+    $cbDetail = $script:Ctl.cbKeyDetail
+    $label = $script:Ctl.lbKeyDetail
+    if (-not $cbType -or -not $cbDetail) { return }
+
+    $kt = Get-SelectedKeyType
+    $cbDetail.Items.Clear()
+    switch ($kt) {
+        'rsa' {
+            [void]$cbDetail.Items.AddRange(@('2048', '3072', '4096'))
+            if ($label) { $label.Text = (Get-CertText 'csr.label.keylen') }
+        }
+        'ecdsa' {
+            [void]$cbDetail.Items.AddRange(@(Get-CurveNameList))
+            if ($label) { $label.Text = (Get-CertText 'keytype.curve') }
+        }
+        default {
+            foreach ($a in @(Get-PqcAlgorithmList $kt)) { [void]$cbDetail.Items.Add($a.Name) }
+            if ($label) { $label.Text = (Get-CertText 'keytype.pqc') }
+        }
+    }
+    if ($cbDetail.Items.Count -gt 0) { $cbDetail.SelectedIndex = 0 }
+
+    # 哈希只对 RSA 有意义; 可导出/机器密钥/可移植这些 certreq 选项对非 RSA 也只是摆设
+    $isRsa = ($kt -eq 'rsa')
+    if ($script:Ctl.cbHash) { $script:Ctl.cbHash.Enabled = $isRsa }
+    if ($script:Ctl.cbExport) { $script:Ctl.cbExport.Enabled = $isRsa }
+    if ($script:Ctl.cbMachine) { $script:Ctl.cbMachine.Enabled = $isRsa }
+    if ($script:Ctl.cbPortable) { $script:Ctl.cbPortable.Enabled = $isRsa }
+}
+
+function Get-SelectedKeyParams {
+    <# 当前界面选出来的密钥参数, 供预览与生成共用 #>
+    $kt = Get-SelectedKeyType
+    $detail = ''
+    if ($script:Ctl.cbKeyDetail -and $script:Ctl.cbKeyDetail.SelectedIndex -ge 0) {
+        $detail = [string]$script:Ctl.cbKeyDetail.SelectedItem
+    }
+    $p = @{ KeyType = $kt; KeySize = 2048; Curve = 'P256'; PqcAlgorithm = ''; Label = 'RSA 2048-bit' }
+    switch ($kt) {
+        'rsa' {
+            if ($detail -ne '') { $p.KeySize = [int]$detail }
+            $p.Label = 'RSA ' + $p.KeySize + '-bit'
+        }
+        'ecdsa' {
+            if ($detail -ne '') { $p.Curve = (ConvertTo-EcCurveName $detail) }
+            $p.Label = 'ECDSA P-' + ($p.Curve -replace '^P', '')
+        }
+        default {
+            if ($detail -eq '') { $detail = (Resolve-PqcAlgorithm $kt '').Name }
+            $p.PqcAlgorithm = $detail
+            $p.Label = $detail
+        }
+    }
+    return $p
+}
+
 function Get-InfPreviewText {
     <# 生成预览内容: certreq 模式下是 INF, 可移植模式下是等价的摘要 #>
     $fields = Get-SubjectFields
     $ekus = @(Get-SelectedEkuOids)
     $kus = @(Get-SelectedKeyUsages)
     $san = @($script:SanEntries)
+    $kp = Get-SelectedKeyParams
 
-    if ((-not (Test-PortableMode)) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0)) {
+    if ($kp.KeyType -eq 'rsa' -and (-not (Test-PortableMode)) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0)) {
         return (Build-InfContent -Subject $fields -EkuOids $ekus `
-                  -KeyLength ([int]$script:Ctl.cbKeyLen.SelectedItem) `
+                  -KeyLength $kp.KeySize `
                   -HashAlg ([string]$script:Ctl.cbHash.SelectedItem) `
                   -Exportable $script:Ctl.cbExport.Checked `
                   -MachineKeySet $script:Ctl.cbMachine.Checked -SanLines $san)
@@ -359,8 +428,10 @@ function Get-InfPreviewText {
     if ($san.Count -gt 0) {
         [void]$sb.AppendLine((Get-CertText 'csr.label.sanvalue') + ': ' + ($san -join ', '))
     }
-    [void]$sb.AppendLine((Get-CertText 'log.csr.key' ([int]$script:Ctl.cbKeyLen.SelectedItem) ([string]$script:Ctl.cbHash.SelectedItem) $false))
+    [void]$sb.AppendLine((Get-CertText 'keytype.label') + ': ' + $kp.Label)
+    [void]$sb.AppendLine((Get-CertText 'log.csr.key' $kp.KeySize ([string]$script:Ctl.cbHash.SelectedItem) $false))
     [void]$sb.AppendLine((Get-CertText 'log.csr.backend' '.NET'))
+    if ($kp.KeyType -ne 'rsa') { [void]$sb.AppendLine((Get-CertText 'csr.hint.nonrsa.preview')) }
     return $sb.ToString()
 }
 
@@ -415,7 +486,8 @@ function Reset-CsrForm {
     if ($script:Ctl.KuChecks) {
         foreach ($name in $script:Ctl.KuChecks.Keys) { $script:Ctl.KuChecks[$name].Checked = $false }
     }
-    $script:Ctl.cbKeyLen.SelectedIndex = 0
+    $script:Ctl.cbKeyType.SelectedIndex = 0
+    Update-KeyDetailItems
     $script:Ctl.cbHash.SelectedIndex = 0
     $script:Ctl.cbExport.Checked = $true
     $script:Ctl.cbMachine.Checked = $false
@@ -516,9 +588,22 @@ function Import-CertToCsrForm {
         }
     }
 
-    $ks = Get-NearestKeySize $prof.KeySize
-    $ksIdx = [Array]::IndexOf(@('2048', '3072', '4096'), [string]$ks)
-    if ($ksIdx -ge 0) { $script:Ctl.cbKeyLen.SelectedIndex = $ksIdx }
+    # 密钥类型: 沿用旧证书的算法 (ECDSA 换回同曲线, 后量子换回同算法)
+    $ktNames = @('rsa', 'ecdsa', 'mldsa', 'slhdsa', 'composite')
+    $ktIdx = [Array]::IndexOf($ktNames, [string]$prof.KeyType)
+    if ($ktIdx -lt 0) { $ktIdx = 0 }
+    $script:Ctl.cbKeyType.SelectedIndex = $ktIdx
+    Update-KeyDetailItems
+
+    $kt = $ktNames[$ktIdx]
+    $detail = ''
+    switch ($kt) {
+        'rsa'   { $detail = [string](Get-NearestKeySize $prof.KeySize) }
+        'ecdsa' { if ($prof.Curve) { $detail = $prof.Curve } }
+        default { if ($prof.PqcAlgorithm) { $detail = $prof.PqcAlgorithm } }
+    }
+    $dIdx = [Array]::IndexOf(@($script:Ctl.cbKeyDetail.Items | ForEach-Object { [string]$_ }), [string]$detail)
+    if ($dIdx -ge 0) { $script:Ctl.cbKeyDetail.SelectedIndex = $dIdx }
 
     $hash = $prof.Hash
     if ($hash -eq 'SHA1' -or $hash -eq '') { $hash = 'SHA256' }
@@ -750,9 +835,11 @@ function Invoke-GenerateCsr {
     }
 
     $portable = Test-PortableMode
-    # certreq 的 INF 无法编码 2.5.29.15, 所以勾了密钥用法就必须走 .NET (私钥落成 .key 文件)
+    $kp = Get-SelectedKeyParams
+    # certreq 的 INF 既写不了 2.5.29.15 (密钥用法), 也写不了非 RSA 密钥, 两种都走 .NET (私钥落成 .key)
     $kuForcesDotnet = ($kus.Count -gt 0) -and (-not $portable) -and (Test-CertReqAvailable)
-    $useCertReq = (-not $portable) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0)
+    $keyTypeForcesDotnet = ($kp.KeyType -ne 'rsa') -and (Test-CertReqAvailable)
+    $useCertReq = (-not $portable) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0) -and ($kp.KeyType -eq 'rsa')
 
     # ---- 覆盖确认 ----
     if (Test-Path -LiteralPath $outFile) {
@@ -777,7 +864,7 @@ function Invoke-GenerateCsr {
     }
 
     $fields = Get-SubjectFields
-    $keySize = [int]$script:Ctl.cbKeyLen.SelectedItem
+    $keySize = $kp.KeySize
     $hash = [string]$script:Ctl.cbHash.SelectedItem
     $san = @($script:SanEntries)
     $outDir = [System.IO.Path]::GetDirectoryName($outFile)
@@ -789,7 +876,8 @@ function Invoke-GenerateCsr {
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.output' (Split-Path $outFile -Leaf))
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.eku' ($ekus -join ', '))
     if ($kus.Count -gt 0) { Write-Log $script:Ctl.log1 (Get-CertText 'csr.log.keyusage' (Format-KeyUsageText $kus)) }
-    Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.key' $keySize $hash $script:Ctl.cbMachine.Checked)
+    if ($kp.KeyType -eq 'rsa') { Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.key' $keySize $hash $script:Ctl.cbMachine.Checked) }
+    else { Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.keytype' $kp.Label) }
     if ($san.Count -gt 0) { Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.san' ($san -join ', ')) }
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.backend' $(if ($useCertReq) { 'certreq' } else { '.NET' }))
 
@@ -843,23 +931,27 @@ function Invoke-GenerateCsr {
             if ($kuForcesDotnet) {
                 Write-Log $script:Ctl.log1 (Get-CertText 'csr.log.keyusage.dotnet') 'DarkOrange'
             }
-            $req = New-CsrRequest -Fields $fields -EkuOids $ekus -SanEntries $san -KeyUsage $kus `
-                      -KeySize $keySize -HashAlgorithm $hash
-            try {
-                $parms = $req.Rsa.ExportParameters($true)
-            } finally {
-                try { $req.Rsa.Dispose() } catch { }
+            if ($keyTypeForcesDotnet) {
+                Write-Log $script:Ctl.log1 (Get-CertText 'cli.csr.keytype.dotnet' $kp.Label) 'DarkOrange'
             }
+            $keyInfo = New-CsrKey -KeyType $kp.KeyType -KeySize $kp.KeySize -Curve $kp.Curve -PqcAlgorithm $kp.PqcAlgorithm
+            try {
+                $req = New-CsrRequest -Fields $fields -EkuOids $ekus -SanEntries $san -KeyUsage $kus `
+                          -HashAlgorithm $hash -KeyInfo $keyInfo
 
-            Write-TextFileNoBom $outFile $req.Pem
-            $size = (Get-Item -LiteralPath $outFile).Length
-            Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.done' $outFile $size) 'DarkGreen'
+                Write-TextFileNoBom $outFile $req.Pem
+                $size = (Get-Item -LiteralPath $outFile).Length
+                Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.done' $outFile $size) 'DarkGreen'
 
-            $keyFile = [System.IO.Path]::ChangeExtension($outFile, '.key')
-            Write-TextFileNoBom $keyFile (ConvertTo-PemPrivateKey $parms 'Pkcs1')
-            Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.keyfile' $keyFile) 'DarkGreen'
-            Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.keyfilewarn') 'DarkOrange'
-            Write-Log $script:Ctl.log1 (Get-CertText 'log.portable.notice') 'Gray'
+                $keyFile = [System.IO.Path]::ChangeExtension($outFile, '.key')
+                $fmt = $(if ($kp.KeyType -eq 'rsa') { 'Pkcs1' } else { 'Pkcs8' })
+                Write-TextFileNoBom $keyFile (Export-CsrKeyText $keyInfo $fmt)
+                Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.keyfile' $keyFile) 'DarkGreen'
+                Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.keyfilewarn') 'DarkOrange'
+                Write-Log $script:Ctl.log1 (Get-CertText 'log.portable.notice') 'Gray'
+            } finally {
+                try { $keyInfo.Key.Dispose() } catch { }
+            }
         }
 
         Write-Log $script:Ctl.log1 ''
@@ -1355,43 +1447,64 @@ function New-MainForm {
     $grpKey.Size = New-Object System.Drawing.Size(676, 128)
     $tab1.Controls.Add($grpKey)
 
-    $grpKey.Controls.Add((New-Label (Get-CertText 'csr.label.keylen') 8 25 70 $fontUi))
-    $script:Ctl.cbKeyLen = New-Object System.Windows.Forms.ComboBox
-    $script:Ctl.cbKeyLen.DropDownStyle = 'DropDownList'
-    [void]$script:Ctl.cbKeyLen.Items.AddRange(@('2048', '3072', '4096'))
-    $script:Ctl.cbKeyLen.SelectedIndex = 0
-    $script:Ctl.cbKeyLen.Location = New-Object System.Drawing.Point(82, 23)
-    $script:Ctl.cbKeyLen.Size = New-Object System.Drawing.Size(90, 22)
-    $grpKey.Controls.Add($script:Ctl.cbKeyLen)
+    $grpKey.Controls.Add((New-Label (Get-CertText 'keytype.label') 8 25 74 $fontUi))
+    $script:Ctl.cbKeyType = New-Object System.Windows.Forms.ComboBox
+    $script:Ctl.cbKeyType.DropDownStyle = 'DropDownList'
+    [void]$script:Ctl.cbKeyType.Items.AddRange(@(
+        (Get-CertText 'keytype.rsa'), (Get-CertText 'keytype.ecdsa'), (Get-CertText 'keytype.mldsa'),
+        (Get-CertText 'keytype.slhdsa'), (Get-CertText 'keytype.composite')))
+    $script:Ctl.cbKeyType.Tag = @('rsa', 'ecdsa', 'mldsa', 'slhdsa', 'composite')
+    $script:Ctl.cbKeyType.SelectedIndex = 0
+    $script:Ctl.cbKeyType.Location = New-Object System.Drawing.Point(82, 23)
+    $script:Ctl.cbKeyType.Size = New-Object System.Drawing.Size(140, 22)
+    $grpKey.Controls.Add($script:Ctl.cbKeyType)
 
-    $grpKey.Controls.Add((New-Label (Get-CertText 'csr.label.hashalg') 190 25 70 $fontUi))
+    # 这个标签/下拉框会随密钥类型变成「密钥长度 / 曲线 / 后量子算法」
+    $script:Ctl.lbKeyDetail = New-Label (Get-CertText 'csr.label.keylen') 236 25 74 $fontUi
+    $grpKey.Controls.Add($script:Ctl.lbKeyDetail)
+    $script:Ctl.cbKeyDetail = New-Object System.Windows.Forms.ComboBox
+    $script:Ctl.cbKeyDetail.DropDownStyle = 'DropDownList'
+    [void]$script:Ctl.cbKeyDetail.Items.AddRange(@('2048', '3072', '4096'))
+    $script:Ctl.cbKeyDetail.SelectedIndex = 0
+    $script:Ctl.cbKeyDetail.Location = New-Object System.Drawing.Point(310, 23)
+    $script:Ctl.cbKeyDetail.Size = New-Object System.Drawing.Size(160, 22)
+    $grpKey.Controls.Add($script:Ctl.cbKeyDetail)
+
+    # 老的 cbKeyLen 保留成 cbKeyDetail 的别名: 续期回填与自检里还在按"密钥位数"用它
+    $script:Ctl.cbKeyLen = $script:Ctl.cbKeyDetail
+
+    $grpKey.Controls.Add((New-Label (Get-CertText 'csr.label.hashalg') 8 54 70 $fontUi))
     $script:Ctl.cbHash = New-Object System.Windows.Forms.ComboBox
     $script:Ctl.cbHash.DropDownStyle = 'DropDownList'
     [void]$script:Ctl.cbHash.Items.AddRange(@('SHA256', 'SHA384', 'SHA512'))
     $script:Ctl.cbHash.SelectedIndex = 0
-    $script:Ctl.cbHash.Location = New-Object System.Drawing.Point(264, 23)
+    $script:Ctl.cbHash.Location = New-Object System.Drawing.Point(82, 52)
     $script:Ctl.cbHash.Size = New-Object System.Drawing.Size(100, 22)
     $grpKey.Controls.Add($script:Ctl.cbHash)
 
     $script:Ctl.cbExport = New-Object System.Windows.Forms.CheckBox
     $script:Ctl.cbExport.Text = (Get-CertText 'csr.chk.exportable')
-    $script:Ctl.cbExport.Location = New-Object System.Drawing.Point(390, 24)
-    $script:Ctl.cbExport.Size = New-Object System.Drawing.Size(140, 22)
+    $script:Ctl.cbExport.Location = New-Object System.Drawing.Point(230, 53)
+    $script:Ctl.cbExport.Size = New-Object System.Drawing.Size(160, 22)
     $script:Ctl.cbExport.Checked = $true
     $grpKey.Controls.Add($script:Ctl.cbExport)
 
     $script:Ctl.cbMachine = New-Object System.Windows.Forms.CheckBox
     $script:Ctl.cbMachine.Text = (Get-CertText 'csr.chk.machine')
-    $script:Ctl.cbMachine.Location = New-Object System.Drawing.Point(82, 52)
-    $script:Ctl.cbMachine.Size = New-Object System.Drawing.Size(320, 22)
+    $script:Ctl.cbMachine.Location = New-Object System.Drawing.Point(400, 53)
+    $script:Ctl.cbMachine.Size = New-Object System.Drawing.Size(260, 22)
     $grpKey.Controls.Add($script:Ctl.cbMachine)
 
     $script:Ctl.cbPortable = New-Object System.Windows.Forms.CheckBox
     $script:Ctl.cbPortable.Text = (Get-CertText 'csr.chk.portable')
-    $script:Ctl.cbPortable.Location = New-Object System.Drawing.Point(82, 76)
+    $script:Ctl.cbPortable.Location = New-Object System.Drawing.Point(8, 78)
     $script:Ctl.cbPortable.Size = New-Object System.Drawing.Size(340, 22)
     $grpKey.Controls.Add($script:Ctl.cbPortable)
-    $grpKey.Controls.Add((New-Hint (Get-CertText 'csr.hint.portable') 82 98 580 $fontSmall))
+    $grpKey.Controls.Add((New-Hint (Get-CertText 'csr.hint.portable') 360 78 310 $fontSmall))
+
+    $script:Ctl.cbKeyType.Add_SelectedIndexChanged({
+        try { Update-KeyDetailItems } catch { }
+    })
 
     # certreq 不可用时只能走可移植模式
     if (-not (Test-CertReqAvailable)) {
@@ -2037,6 +2150,21 @@ function Invoke-GuiSelfTest {
         Reset-CsrForm
         $kuAfterReset = @($script:KeyUsageNames | Where-Object { $script:Ctl.KuChecks[$_].Checked })
         Add-Result ($kuAfterReset.Count -eq 0) 'key usage: reset clears the checkboxes'
+
+        # 密钥类型: 下拉框切换后, 右边的细节下拉框要跟着换 (位数 / 曲线 / 算法)
+        $script:Ctl.cbKeyType.SelectedIndex = 1
+        Update-KeyDetailItems
+        $kpEc = Get-SelectedKeyParams
+        $ecItems = @($script:Ctl.cbKeyDetail.Items | ForEach-Object { [string]$_ })
+        Add-Result (($kpEc.KeyType -eq 'ecdsa') -and ($kpEc.Label -eq 'ECDSA P-256') -and
+                    ($ecItems.Count -eq 3) -and ($ecItems -contains 'P384')) 'key type: choosing ECDSA switches to curves'
+
+        $script:Ctl.cbKeyType.SelectedIndex = 0
+        Update-KeyDetailItems
+        $kpRsa = Get-SelectedKeyParams
+        $rsaItems = @($script:Ctl.cbKeyDetail.Items | ForEach-Object { [string]$_ })
+        Add-Result (($kpRsa.KeyType -eq 'rsa') -and ($kpRsa.Label -eq 'RSA 2048-bit') -and
+                    ($rsaItems -contains '4096')) 'key type: switching back restores RSA sizes'
     } catch {
         Add-Result $false ('unexpected error: ' + $_.Exception.Message)
     } finally {

@@ -14,7 +14,7 @@ if (-not (Get-Command Get-CertText -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'CertI18n.ps1')
 }
 
-$script:CertToolVersion = '2.3.1'
+$script:CertToolVersion = '2.4.0'
 
 # ------------------------------------------------------------
 #  平台 / 运行时探测
@@ -636,6 +636,571 @@ function Read-PrivateKeyFile {
     throw (Get-CertText 'err.key.unreadable' $Path)
 }
 
+# ------------------------------------------------------------
+#  密钥类型 (2.4.0): RSA / ECDSA / 后量子 (ML-DSA, SLH-DSA, 复合)
+#  这一层把"要哪种密钥"与"怎么用它签 CSR"解耦, CSR 构造见 New-CsrRequest
+# ------------------------------------------------------------
+function Get-KeyTypeNameList {
+    <# 内部使用的密钥类型名 (小写), 顺序就是界面上下拉框的顺序 #>
+    return @('rsa', 'ecdsa', 'mldsa', 'slhdsa', 'composite')
+}
+
+function Resolve-KeyType {
+    <# 把用户手上的若干种写法收拢成内部名; 认不出就报错, 不做猜测 #>
+    param([string]$Text)
+    $t = ([string]$Text).Trim().ToLowerInvariant()
+    if ($t -eq '') { return 'rsa' }
+    if ($t -match '^rsa[0-9]*$') { return 'rsa' }
+    if ($t -match '^(ec|ecc|ecdsa)[0-9]*$') { return 'ecdsa' }
+    if ($t -match '^(ml-?dsa|dilithium)[0-9]*$') { return 'mldsa' }
+    if ($t -match '^(slh-?dsa|sphincsplus|sphincs)[0-9]*$') { return 'slhdsa' }
+    if ($t -match '^(composite|hybrid)$') { return 'composite' }
+    throw (Get-CertText 'err.keytype.unknown' $Text)
+}
+
+function Test-KeyTypeSupported {
+    <# 当前运行时里有没有对应的 .NET 类型?
+       RSA / ECDSA 哪个平台都有; 后量子类型要 .NET 10 以上
+       (Windows PowerShell 5.1 跑在 .NET Framework 4.8 上, 一定没有)。 #>
+    param([string]$KeyType)
+    switch (Resolve-KeyType $KeyType) {
+        'rsa'       { return [bool]('System.Security.Cryptography.RSA' -as [type]) }
+        'ecdsa'     { return [bool]('System.Security.Cryptography.ECDsa' -as [type]) }
+        'mldsa'     { return [bool]('System.Security.Cryptography.MLDsa' -as [type]) }
+        'slhdsa'    { return [bool]('System.Security.Cryptography.SlhDsa' -as [type]) }
+        'composite' { return [bool]('System.Security.Cryptography.CompositeMLDsa' -as [type]) }
+    }
+    return $false
+}
+
+function Get-KeyTypeDisplayName {
+    param([string]$KeyType)
+    switch (Resolve-KeyType $KeyType) {
+        'rsa'       { return 'RSA' }
+        'ecdsa'     { return 'ECDSA' }
+        'mldsa'     { return 'ML-DSA' }
+        'slhdsa'    { return 'SLH-DSA' }
+        'composite' { return 'Composite ML-DSA' }
+    }
+    return [string]$KeyType
+}
+
+# ------------------------------------------------------------
+#  ECDSA 曲线
+# ------------------------------------------------------------
+function Get-CurveNameList {
+    <# 界面/命令行对外用的曲线名 #>
+    return @('P256', 'P384', 'P521')
+}
+
+function ConvertTo-EcCurveName {
+    <# 各种写法 -> P256 / P384 / P521 #>
+    param([string]$Curve)
+    $c = ([string]$Curve).Trim().ToUpperInvariant().Replace('-', '').Replace('_', '')
+    if ($c -eq '') { return 'P256' }
+    switch ($c) {
+        'P256'       { return 'P256' }
+        'P384'       { return 'P384' }
+        'P521'       { return 'P521' }
+        'SECP256R1'  { return 'P256' }
+        'SECP384R1'  { return 'P384' }
+        'SECP521R1'  { return 'P521' }
+        'PRIME256V1' { return 'P256' }
+        'NISTP256'   { return 'P256' }
+        'NISTP384'   { return 'P384' }
+        'NISTP521'   { return 'P521' }
+        '256'        { return 'P256' }
+        '384'        { return 'P384' }
+        '521'        { return 'P521' }
+    }
+    throw (Get-CertText 'err.curve.unknown' $Curve)
+}
+
+function ConvertTo-EcCurve {
+    param([string]$Curve)
+    switch (ConvertTo-EcCurveName $Curve) {
+        'P256' { return [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256 }
+        'P384' { return [System.Security.Cryptography.ECCurve+NamedCurves]::nistP384 }
+        'P521' { return [System.Security.Cryptography.ECCurve+NamedCurves]::nistP521 }
+    }
+}
+
+function ConvertFrom-EcCurveToOid {
+    <# 命名曲线 OID。
+       注意: .NET Framework 上 ExportParameters().Curve.Oid 是空的, 只能自己映射 #>
+    param([string]$Curve)
+    switch (ConvertTo-EcCurveName $Curve) {
+        'P256' { return '1.2.840.10045.3.1.7' }
+        'P384' { return '1.3.132.0.34' }
+        'P521' { return '1.3.132.0.35' }
+    }
+}
+
+function ConvertFrom-EcOidToCurve {
+    param([string]$Oid)
+    switch ([string]$Oid) {
+        '1.2.840.10045.3.1.7' { return 'P256' }
+        '1.3.132.0.34'        { return 'P384' }
+        '1.3.132.0.35'        { return 'P521' }
+    }
+    return ''
+}
+
+# ------------------------------------------------------------
+#  后量子算法表
+#  Member 是 .NET 里的静态属性名; 用反射取值, 免得旧运行时解析不到类型
+# ------------------------------------------------------------
+function Get-PqcAlgorithmList {
+    param([string]$KeyType)
+    switch (Resolve-KeyType $KeyType) {
+        'mldsa' {
+            return @(
+                [PSCustomObject]@{ Name = 'ML-DSA-44'; Member = 'MLDsa44'; Label = 'ML-DSA-44' }
+                [PSCustomObject]@{ Name = 'ML-DSA-65'; Member = 'MLDsa65'; Label = 'ML-DSA-65' }
+                [PSCustomObject]@{ Name = 'ML-DSA-87'; Member = 'MLDsa87'; Label = 'ML-DSA-87' }
+            )
+        }
+        'slhdsa' {
+            return @(
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-128s';  Member = 'SlhDsaSha2_128s';  Label = 'SLH-DSA-SHA2-128s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-128f';  Member = 'SlhDsaSha2_128f';  Label = 'SLH-DSA-SHA2-128f' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-128s'; Member = 'SlhDsaShake128s';  Label = 'SLH-DSA-SHAKE-128s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-128f'; Member = 'SlhDsaShake128f';  Label = 'SLH-DSA-SHAKE-128f' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-192s';  Member = 'SlhDsaSha2_192s';  Label = 'SLH-DSA-SHA2-192s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-192f';  Member = 'SlhDsaSha2_192f';  Label = 'SLH-DSA-SHA2-192f' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-192s'; Member = 'SlhDsaShake192s';  Label = 'SLH-DSA-SHAKE-192s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-192f'; Member = 'SlhDsaShake192f';  Label = 'SLH-DSA-SHAKE-192f' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-256s';  Member = 'SlhDsaSha2_256s';  Label = 'SLH-DSA-SHA2-256s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHA2-256f';  Member = 'SlhDsaSha2_256f';  Label = 'SLH-DSA-SHA2-256f' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-256s'; Member = 'SlhDsaShake256s';  Label = 'SLH-DSA-SHAKE-256s' }
+                [PSCustomObject]@{ Name = 'SLH-DSA-SHAKE-256f'; Member = 'SlhDsaShake256f';  Label = 'SLH-DSA-SHAKE-256f' }
+            )
+        }
+        'composite' {
+            return @(
+                [PSCustomObject]@{ Name = 'ML-DSA-44+ECDSA-P256'; Member = 'MLDsa44WithECDsaP256'; Label = 'ML-DSA-44 + ECDSA P-256' }
+                [PSCustomObject]@{ Name = 'ML-DSA-44+RSA-2048';   Member = 'MLDsa44WithRSA2048Pss'; Label = 'ML-DSA-44 + RSA-2048 (PSS)' }
+                [PSCustomObject]@{ Name = 'ML-DSA-65+ECDSA-P384'; Member = 'MLDsa65WithECDsaP384'; Label = 'ML-DSA-65 + ECDSA P-384' }
+                [PSCustomObject]@{ Name = 'ML-DSA-65+RSA-3072';   Member = 'MLDsa65WithRSA3072Pss'; Label = 'ML-DSA-65 + RSA-3072 (PSS)' }
+                [PSCustomObject]@{ Name = 'ML-DSA-87+ECDSA-P521'; Member = 'MLDsa87WithECDsaP521'; Label = 'ML-DSA-87 + ECDSA P-521' }
+                [PSCustomObject]@{ Name = 'ML-DSA-87+RSA-4096';   Member = 'MLDsa87WithRSA4096Pss'; Label = 'ML-DSA-87 + RSA-4096 (PSS)' }
+            )
+        }
+    }
+    return @()
+}
+
+function Resolve-PqcAlgorithm {
+    <# 算法名容错: 大小写、空格、连字符都不敏感; 认不出时把可选项列出来 #>
+    param([string]$KeyType, [string]$Text)
+    $list = @(Get-PqcAlgorithmList $KeyType)
+    if ($list.Count -eq 0) { throw (Get-CertText 'err.pqc.notpqc' (Get-KeyTypeDisplayName $KeyType)) }
+    $want = ([string]$Text).Trim()
+    if ($want -eq '') { return $list[0] }
+    foreach ($a in $list) { if ($a.Name -eq $want) { return $a } }
+    $wr = $want.ToUpperInvariant() -replace '[^A-Z0-9]', ''
+    foreach ($a in $list) {
+        if (($a.Name.ToUpperInvariant() -replace '[^A-Z0-9]', '') -eq $wr) { return $a }
+    }
+    throw (Get-CertText 'err.pqc.unknown' $Text (($list | ForEach-Object { $_.Name }) -join ', '))
+}
+
+# ------------------------------------------------------------
+#  生成密钥对象
+# ------------------------------------------------------------
+function New-CsrKey {
+    <# 返回 @{ KeyType; Key; Label; KeySize; Curve; PqcAlgorithm }
+       Key 是 RSA / ECDsa / MLDsa / SlhDsa / CompositeMLDsa 实例。
+       后量子类型在旧运行时里不存在 —— 这里直接给明确提示, 不让上层去猜。 #>
+    param(
+        [string]$KeyType = 'rsa',
+        [int]$KeySize = 2048,
+        [string]$Curve = 'P256',
+        [string]$PqcAlgorithm = ''
+    )
+    $kt = Resolve-KeyType $KeyType
+    if (-not (Test-KeyTypeSupported $kt)) {
+        throw (Get-CertText 'err.keytype.unsupported' (Get-KeyTypeDisplayName $kt) (Get-PlatformLabel))
+    }
+
+    switch ($kt) {
+        'rsa' {
+            if ($KeySize -lt 1024 -or $KeySize -gt 8192) {
+                throw (Get-CertText 'cli.param.invalid' '-KeySize' $KeySize)
+            }
+            $key = [System.Security.Cryptography.RSA]::Create($KeySize)
+            return [PSCustomObject]@{
+                KeyType = 'rsa'; Key = $key; KeySize = $KeySize
+                Label = ('RSA ' + $KeySize + '-bit'); Curve = ''; PqcAlgorithm = ''
+            }
+        }
+        'ecdsa' {
+            $curveName = ConvertTo-EcCurveName $Curve
+            $key = [System.Security.Cryptography.ECDsa]::Create((ConvertTo-EcCurve $curveName))
+            return [PSCustomObject]@{
+                KeyType = 'ecdsa'; Key = $key; KeySize = $key.KeySize
+                Label = ('ECDSA P-' + ($curveName -replace '^P', '')); Curve = $curveName; PqcAlgorithm = ''
+            }
+        }
+        'mldsa' {
+            $alg = Resolve-PqcAlgorithm 'mldsa' $PqcAlgorithm
+            $algType = 'System.Security.Cryptography.MLDsaAlgorithm' -as [type]
+            $value = $algType.GetProperty($alg.Member).GetValue($null)
+            $key = [System.Security.Cryptography.MLDsa]::GenerateKey($value)
+            return [PSCustomObject]@{
+                KeyType = 'mldsa'; Key = $key; KeySize = 0
+                Label = $alg.Label; Curve = ''; PqcAlgorithm = $alg.Name
+            }
+        }
+        'slhdsa' {
+            $alg = Resolve-PqcAlgorithm 'slhdsa' $PqcAlgorithm
+            $algType = 'System.Security.Cryptography.SlhDsaAlgorithm' -as [type]
+            $value = $algType.GetProperty($alg.Member).GetValue($null)
+            try {
+                $key = [System.Security.Cryptography.SlhDsa]::GenerateKey($value)
+            } catch {
+                # 有类型不代表平台支持: 底层 OpenSSL 没带 SLH-DSA 时这里会炸
+                throw (Get-CertText 'err.pqc.platform' $alg.Name ($_.Exception.Message -replace '\s+', ' '))
+            }
+            return [PSCustomObject]@{
+                KeyType = 'slhdsa'; Key = $key; KeySize = 0
+                Label = $alg.Label; Curve = ''; PqcAlgorithm = $alg.Name
+            }
+        }
+        'composite' {
+            $alg = Resolve-PqcAlgorithm 'composite' $PqcAlgorithm
+            $algType = 'System.Security.Cryptography.CompositeMLDsaAlgorithm' -as [type]
+            $value = $algType.GetProperty($alg.Member).GetValue($null)
+            try {
+                $key = [System.Security.Cryptography.CompositeMLDsa]::GenerateKey($value)
+            } catch {
+                throw (Get-CertText 'err.pqc.platform' $alg.Name ($_.Exception.Message -replace '\s+', ' '))
+            }
+            return [PSCustomObject]@{
+                KeyType = 'composite'; Key = $key; KeySize = 0
+                Label = $alg.Label; Curve = ''; PqcAlgorithm = $alg.Name
+            }
+        }
+    }
+    throw (Get-CertText 'err.keytype.unknown' $KeyType)
+}
+
+function Get-CsrKeyDescription {
+    param($KeyInfo)
+    if (-not $KeyInfo) { return '' }
+    return [string]$KeyInfo.Label
+}
+
+# ------------------------------------------------------------
+#  ECDSA 私钥的 DER 编码
+#  .NET Framework 4.8 的 ECDsa 没有 ExportPkcs8PrivateKey, 自己拼 SEC1 / PKCS#8
+# ------------------------------------------------------------
+function ConvertTo-EcPrivateKeySec1 {
+    <# RFC 5915:
+       ECPrivateKey ::= SEQUENCE {
+         version INTEGER 1,
+         privateKey OCTET STRING,
+         parameters [0] EXPLICIT ECParameters OPTIONAL,   -- 命名曲线 OID
+         publicKey  [1] EXPLICIT BIT STRING OPTIONAL } #>
+    param($KeyInfo)
+    $p = $KeyInfo.Key.ExportParameters($true)
+    $curveOid = ConvertFrom-EcCurveToOid $KeyInfo.Curve
+    if ($curveOid -eq '') { throw (Get-CertText 'err.curve.unknown' $KeyInfo.Curve) }
+
+    $body = @(
+        (ConvertTo-DerInteger ([byte[]]@(1)))
+        (Join-Bytes @([byte[]]@(0x04), (ConvertTo-DerLength $p.D.Length), $p.D))
+    )
+    $oidDer = ConvertTo-DerOid $curveOid
+    $body += (Join-Bytes @([byte[]]@(0xA0), (ConvertTo-DerLength $oidDer.Length), $oidDer))
+
+    $point = Join-Bytes @([byte[]]@(0x04), $p.Q.X, $p.Q.Y)
+    $bit = Join-Bytes @([byte[]]@(0x03), (ConvertTo-DerLength ($point.Length + 1)), ([byte[]]@(0x00)), $point)
+    $body += (Join-Bytes @([byte[]]@(0xA1), (ConvertTo-DerLength $bit.Length), $bit))
+
+    return (ConvertTo-DerSequence $body)
+}
+
+function ConvertTo-EcPkcs8 {
+    <# PKCS#8 PrivateKeyInfo, 里面装 SEC1 的 ECPrivateKey #>
+    param($KeyInfo)
+    $sec1 = ConvertTo-EcPrivateKeySec1 $KeyInfo
+    $curveOid = ConvertFrom-EcCurveToOid $KeyInfo.Curve
+    $algId = ConvertTo-DerSequence @(
+        (ConvertTo-DerOid '1.2.840.10045.2.1')
+        (ConvertTo-DerOid $curveOid)
+    )
+    $oct = Join-Bytes @([byte[]]@(0x04), (ConvertTo-DerLength $sec1.Length), $sec1)
+    $inner = Join-Bytes @((ConvertTo-DerInteger ([byte[]]@(0))), $algId, $oct)
+    return (Join-Bytes @([byte[]]@(0x30), (ConvertTo-DerLength $inner.Length), $inner))
+}
+
+function ConvertFrom-EcPrivateKeySec1 {
+    <# SEC1 DER -> ECDsa 实例 (读回 .key 文件时用) #>
+    param([byte[]]$Der)
+    $pos = 0
+    $seq = Read-DerElement $Der ([ref]$pos)
+    if ($seq.Tag -ne 0x30) { throw (Get-CertText 'err.key.unreadable' '') }
+    $p = 0
+    $null = Read-DerElement $seq.Value ([ref]$p)          # version
+    $priv = Read-DerElement $seq.Value ([ref]$p)          # privateKey
+    $curveName = ''
+    $x = $null; $y = $null
+    while ($p -lt $seq.Value.Length) {
+        $el = Read-DerElement $seq.Value ([ref]$p)
+        if ($el.Tag -eq 0xA0) {
+            $q = 0
+            $oidEl = Read-DerElement $el.Value ([ref]$q)
+            if ($oidEl.Tag -eq 0x06) { $curveName = ConvertFrom-EcOidToCurve (ConvertDerOidText $oidEl.Value) }
+        } elseif ($el.Tag -eq 0xA1) {
+            $q = 0
+            $bitEl = Read-DerElement $el.Value ([ref]$q)
+            if ($bitEl.Tag -eq 0x03 -and $bitEl.Value.Length -gt 1) {
+                $point = New-Object byte[] ($bitEl.Value.Length - 1)
+                [System.Array]::Copy($bitEl.Value, 1, $point, 0, $point.Length)
+                if ($point.Length -ge 3 -and $point[0] -eq 0x04) {
+                    $half = [int](($point.Length - 1) / 2)
+                    $x = New-Object byte[] $half
+                    $y = New-Object byte[] $half
+                    [System.Array]::Copy($point, 1, $x, 0, $half)
+                    [System.Array]::Copy($point, (1 + $half), $y, 0, $half)
+                }
+            }
+        }
+    }
+    if ($curveName -eq '') { throw (Get-CertText 'err.curve.unknown' '') }
+
+    $parms = New-Object System.Security.Cryptography.ECParameters
+    $parms.Curve = ConvertTo-EcCurve $curveName
+    $parms.D = $priv.Value
+    if ($x -and $y) {
+        $point = New-Object System.Security.Cryptography.ECPoint
+        $point.X = $x
+        $point.Y = $y
+        $parms.Q = $point
+    }
+    $ec = [System.Security.Cryptography.ECDsa]::Create()
+    $ec.ImportParameters($parms)
+    return $ec
+}
+
+function Export-CsrKeyText {
+    <# 私钥 -> PEM。Format 为空时按类型选最通用的那种:
+       RSA -> PKCS#1 (RSA PRIVATE KEY)
+       ECDSA -> PKCS#8 (PRIVATE KEY), sec1 时给 EC PRIVATE KEY
+       后量子 -> PKCS#8 (PRIVATE KEY) #>
+    param($KeyInfo, [string]$Format = '')
+    if (-not $KeyInfo) { throw (Get-CertText 'err.key.unreadable' '') }
+    $fmt = ([string]$Format).Trim().ToLowerInvariant()
+
+    switch ($KeyInfo.KeyType) {
+        'rsa' {
+            $parms = $KeyInfo.Key.ExportParameters($true)
+            if ($fmt -eq 'pkcs8') { return (ConvertTo-PemBlock (ConvertTo-Pkcs8Rsa $parms) 'PRIVATE KEY') }
+            return (ConvertTo-PemBlock (ConvertTo-Pkcs1Rsa $parms) 'RSA PRIVATE KEY')
+        }
+        'ecdsa' {
+            if ($fmt -eq 'sec1') { return (ConvertTo-PemBlock (ConvertTo-EcPrivateKeySec1 $KeyInfo) 'EC PRIVATE KEY') }
+            if ($fmt -eq 'pkcs1') { throw (Get-CertText 'err.keyformat.mismatch' 'ECDSA' 'PKCS#1') }
+            $pkcs8 = $null
+            try { $pkcs8 = $KeyInfo.Key.ExportPkcs8PrivateKey() } catch { }
+            if (-not $pkcs8) { $pkcs8 = ConvertTo-EcPkcs8 $KeyInfo }
+            return (ConvertTo-PemBlock $pkcs8 'PRIVATE KEY')
+        }
+        default {
+            $der = $KeyInfo.Key.ExportPkcs8PrivateKey()
+            return (ConvertTo-PemBlock $der 'PRIVATE KEY')
+        }
+    }
+}
+
+# ------------------------------------------------------------
+#  从证书读密钥类型 (续期要沿用旧证书的算法)
+# ------------------------------------------------------------
+function Get-CertKeyInfo {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
+    $info = [PSCustomObject]@{
+        KeyType = 'unknown'; Curve = ''; PqcAlgorithm = ''; KeySize = 0; Label = ''
+    }
+    if (-not $Cert) { return $info }
+
+    $oid = ''
+    try { $oid = [string]$Cert.PublicKey.Oid.Value } catch { }
+
+    switch ($oid) {
+        '1.2.840.113549.1.1.1' {
+            $info.KeyType = 'rsa'
+            $parms = Get-RsaPublicParameters $Cert
+            if ($parms -and $parms.Modulus) { $info.KeySize = $parms.Modulus.Length * 8 }
+            $info.Label = 'RSA ' + $info.KeySize + '-bit'
+            return $info
+        }
+        '1.2.840.10045.2.1' {
+            $info.KeyType = 'ecdsa'
+            $curveOid = ''
+            try {
+                # PublicKey.EncodedParameters 就是 id-ecPublicKey 的参数: 命名曲线 OID
+                $raw = $Cert.PublicKey.EncodedParameters.RawData
+                if ($raw -and $raw.Length -gt 0) {
+                    $p = 0
+                    $el = Read-DerElement $raw ([ref]$p)
+                    if ($el.Tag -eq 0x06) { $curveOid = ConvertDerOidText $el.Value }
+                }
+            } catch { }
+            $curve = ConvertFrom-EcOidToCurve $curveOid
+            $info.Curve = $curve
+            if ($curve -ne '') {
+                $info.KeySize = [int]($curve -replace '^P', '')
+                $info.Label = 'ECDSA P-' + ($curve -replace '^P', '')
+            } else {
+                $info.Label = 'ECDSA'
+            }
+            return $info
+        }
+    }
+
+    $pq = @{
+        '2.16.840.1.101.3.4.3.17' = 'ML-DSA-44'
+        '2.16.840.1.101.3.4.3.18' = 'ML-DSA-65'
+        '2.16.840.1.101.3.4.3.19' = 'ML-DSA-87'
+    }
+    if ($pq.ContainsKey($oid)) {
+        $info.KeyType = 'mldsa'
+        $info.PqcAlgorithm = $pq[$oid]
+        $info.Label = $pq[$oid]
+        return $info
+    }
+    if ($oid -ne '') { $info.Label = $oid }
+    return $info
+}
+
+function ConvertFrom-Pkcs8EcPrivateKey {
+    <# PKCS#8 里装 EC 私钥: PrivateKeyInfo{ version, algId{ id-ecPublicKey, curveOid }, OCTET STRING(ECPrivateKey) } #>
+    param([byte[]]$Der)
+    $pos = 0
+    $seq = Read-DerElement $Der ([ref]$pos)
+    if ($seq.Tag -ne 0x30) { throw (Get-CertText 'err.key.unreadable' '') }
+    $p = 0
+    $null = Read-DerElement $seq.Value ([ref]$p)             # version
+    $algId = Read-DerElement $seq.Value ([ref]$p)
+    $q = 0
+    $oidDoc = Read-DerElement $algId.Value ([ref]$q)
+    $curveEl = Read-DerElement $algId.Value ([ref]$q)
+    if ($oidDoc.Tag -ne 0x06 -or $curveEl.Tag -ne 0x06) { throw (Get-CertText 'err.key.unreadable' '') }
+    $curveOid = ConvertDerOidText $curveEl.Value
+    $curve = ConvertFrom-EcOidToCurve $curveOid
+    if ($curve -eq '') { throw (Get-CertText 'err.curve.unknown' $curveOid) }
+    $oct = Read-DerElement $seq.Value ([ref]$p)
+    $ec = ConvertFrom-EcPrivateKeySec1 $oct.Value
+    return [PSCustomObject]@{
+        KeyType = 'ecdsa'; Key = $ec; KeySize = [int]($curve -replace '^P', '')
+        Label = ('ECDSA P-' + ($curve -replace '^P', '')); Curve = $curve; PqcAlgorithm = ''
+    }
+}
+
+function ConvertFrom-PemPrivateKeyAny {
+    <# PEM -> 密钥对象 (KeyInfo): RSA (PKCS#1 / PKCS#8) 与 ECDSA (SEC1 / PKCS#8) #>
+    param([string]$PemText)
+    $blocks = @(Get-PemBlocks $PemText)
+    if ($blocks.Count -eq 0) { throw (Get-CertText 'err.pem.no.block') }
+
+    foreach ($b in $blocks) {
+        $label = $b.Label
+        if ($label -match 'ENCRYPTED') { throw (Get-CertText 'err.key.encrypted') }
+        if ($label -match 'OPENSSH') { throw (Get-CertText 'err.key.openssh') }
+        $der = [System.Convert]::FromBase64String($b.Base64)
+        if ($label -match '^RSA PRIVATE KEY$') {
+            $parms = ConvertFrom-Pkcs1Rsa $der
+            $rsa = [System.Security.Cryptography.RSA]::Create()
+            $rsa.ImportParameters($parms)
+            return [PSCustomObject]@{
+                KeyType = 'rsa'; Key = $rsa; KeySize = $rsa.KeySize
+                Label = ('RSA ' + $rsa.KeySize + '-bit'); Curve = ''; PqcAlgorithm = ''
+            }
+        }
+        if ($label -match '^EC PRIVATE KEY$') {
+            $ec = ConvertFrom-EcPrivateKeySec1 $der
+            $curve = ''
+            try { $curve = ConvertFrom-EcOidToCurve $ec.ExportParameters($false).Curve.Oid.Value } catch { }
+            if ($curve -eq '') {
+                switch ($ec.KeySize) {
+                    256 { $curve = 'P256' }
+                    384 { $curve = 'P384' }
+                    521 { $curve = 'P521' }
+                }
+            }
+            return [PSCustomObject]@{
+                KeyType = 'ecdsa'; Key = $ec; KeySize = $ec.KeySize
+                Label = ('ECDSA ' + $ec.KeySize + '-bit'); Curve = $curve; PqcAlgorithm = ''
+            }
+        }
+        if ($label -match '^PRIVATE KEY$') {
+            # PKCS#8: 先看 algId 的第一个 OID 决定是什么密钥
+            $algOid = ''
+            try {
+                $p0 = 0
+                $outer = Read-DerElement $der ([ref]$p0)
+                $p1 = 0
+                $null = Read-DerElement $outer.Value ([ref]$p1)
+                $algId = Read-DerElement $outer.Value ([ref]$p1)
+                $p2 = 0
+                $oidEl = Read-DerElement $algId.Value ([ref]$p2)
+                if ($oidEl.Tag -eq 0x06) { $algOid = ConvertDerOidText $oidEl.Value }
+            } catch { }
+            switch ($algOid) {
+                '1.2.840.10045.2.1' { return (ConvertFrom-Pkcs8EcPrivateKey $der) }
+                '1.2.840.113549.1.1.1' {
+                    $parms = ConvertFrom-Pkcs8Rsa $der
+                    $rsa = [System.Security.Cryptography.RSA]::Create()
+                    $rsa.ImportParameters($parms)
+                    return [PSCustomObject]@{
+                        KeyType = 'rsa'; Key = $rsa; KeySize = $rsa.KeySize
+                        Label = ('RSA ' + $rsa.KeySize + '-bit'); Curve = ''; PqcAlgorithm = ''
+                    }
+                }
+                '2.16.840.1.101.3.4.3.17' { return (ConvertFrom-Pkcs8Pqc $der 'ML-DSA-44' 'MLDsa') }
+                '2.16.840.1.101.3.4.3.18' { return (ConvertFrom-Pkcs8Pqc $der 'ML-DSA-65' 'MLDsa') }
+                '2.16.840.1.101.3.4.3.19' { return (ConvertFrom-Pkcs8Pqc $der 'ML-DSA-87' 'MLDsa') }
+            }
+            throw (Get-CertText 'err.key.unreadable' $algOid)
+        }
+    }
+    throw (Get-CertText 'err.key.unreadable' '')
+}
+
+function ConvertFrom-Pkcs8Pqc {
+    <# 后量子 PKCS#8 交给运行时自己读 (只有带这些类型的运行时才可能走到这里) #>
+    param([byte[]]$Der, [string]$Label, [string]$TypeName)
+    $t = ('System.Security.Cryptography.' + $TypeName) -as [type]
+    if (-not $t) { throw (Get-CertText 'err.keytype.unsupported' $Label (Get-PlatformLabel)) }
+    $pem = ConvertTo-PemBlock $Der 'PRIVATE KEY'
+    try { $key = $t::ImportFromPem($pem) } catch { throw (Get-CertText 'err.pqc.platform' $Label ($_.Exception.Message -replace '\s+', ' ')) }
+    return [PSCustomObject]@{
+        KeyType = 'mldsa'; Key = $key; KeySize = 0
+        Label = $Label; Curve = ''; PqcAlgorithm = $Label
+    }
+}
+
+function Read-PrivateKeyAnyFile {
+    <# 读私钥文件 (任意类型): PEM 或裸 DER #>
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { throw (Get-CertText 'err.file.notfound' $Path) }
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    $text = Get-BytesAsText $bytes
+    if ($text -match '-----BEGIN') { return (ConvertFrom-PemPrivateKeyAny $text) }
+    try { return (ConvertFrom-PemPrivateKeyAny (ConvertTo-PemBlock $bytes 'PRIVATE KEY')) } catch { }
+    try {
+        $parms = ConvertFrom-Pkcs1Rsa $bytes
+        $rsa = [System.Security.Cryptography.RSA]::Create()
+        $rsa.ImportParameters($parms)
+        return [PSCustomObject]@{
+            KeyType = 'rsa'; Key = $rsa; KeySize = $rsa.KeySize
+            Label = ('RSA ' + $rsa.KeySize + '-bit'); Curve = ''; PqcAlgorithm = ''
+        }
+    } catch { }
+    throw (Get-CertText 'err.key.unreadable' $Path)
+}
+
 function New-RsaKeyPair {
     param([int]$KeySize = 2048)
     $rsa = [System.Security.Cryptography.RSA]::Create($KeySize)
@@ -677,6 +1242,11 @@ function Test-CertReqUsable {
 }
 
 function New-CsrRequest {
+    <# 生成 PKCS#10 CSR。
+       密钥来源二选一:
+         -KeyInfo (New-CsrKey 的返回值): 支持 RSA / ECDSA / ML-DSA / SLH-DSA / CompositeMLDsa
+         -Rsa (旧参数): 直接给一个 RSA 实例, 2.0~2.3 的调用方还在用
+       注意: 后量子 / ECDSA 的签名算法由密钥自身决定, HashAlgorithm 只对 RSA 有效 #>
     param(
         [hashtable]$Fields,
         [string[]]$EkuOids = @(),
@@ -684,21 +1254,58 @@ function New-CsrRequest {
         [string[]]$KeyUsage = @(),
         [int]$KeySize = 2048,
         [string]$HashAlgorithm = 'SHA256',
-        $Rsa = $null
+        [string]$Curve = 'P256',
+        [string]$PqcAlgorithm = '',
+        $Rsa = $null,
+        $KeyInfo = $null
     )
     if (-not (Test-CsrBackendAvailable)) { throw (Get-CertText 'err.no.certificaterequest') }
 
     $ownKey = $false
-    if (-not $Rsa) {
-        $Rsa = [System.Security.Cryptography.RSA]::Create($KeySize)
-        $ownKey = $true
+    if (-not $KeyInfo) {
+        if ($Rsa) {
+            # 旧调用方传进来的 RSA: 包成 KeyInfo, 所有权仍在调用方
+            $size = 0
+            try { $size = $Rsa.KeySize } catch { }
+            $KeyInfo = [PSCustomObject]@{
+                KeyType = 'rsa'; Key = $Rsa; KeySize = $size
+                Label = ('RSA ' + $size + '-bit'); Curve = ''; PqcAlgorithm = ''
+            }
+        } else {
+            $KeyInfo = New-CsrKey -KeyType 'rsa' -KeySize $KeySize
+            $ownKey = $true
+        }
     }
+
     try {
         $dnDer = New-DistinguishedNameDer $Fields
         $dn = [System.Security.Cryptography.X509Certificates.X500DistinguishedName]::new([byte[]]$dnDer)
         $hash = ConvertTo-HashAlgorithmName $HashAlgorithm
-        $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-            $dn, $Rsa, $hash, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+
+        switch ($KeyInfo.KeyType) {
+            'rsa' {
+                $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                    $dn, $KeyInfo.Key, $hash, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+            }
+            'ecdsa' {
+                $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                    $dn, $KeyInfo.Key, $hash)
+            }
+            default {
+                # 后量子签名不在外部指定哈希 (算法内部固定), 构造器只有 (DN, key)。
+                # 有类型不代表平台能造 CSR —— 底层 OpenSSL 没实现时会抛
+                # "Operation is not supported on this platform", 这里翻译成人话。
+                try {
+                    $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                        $dn, $KeyInfo.Key)
+                } catch {
+                    if ($_.Exception.Message -match 'not supported') {
+                        throw (Get-CertText 'err.pqc.csr' $KeyInfo.Label ($_.Exception.Message -replace '\s+', ' '))
+                    }
+                    throw
+                }
+            }
+        }
 
         $san = New-SanExtensionDer $SanEntries
         if ($san) {
@@ -719,14 +1326,21 @@ function New-CsrRequest {
 
         $der = $req.CreateSigningRequest()
         return [PSCustomObject]@{
-            Der     = $der
-            Pem     = (ConvertTo-PemBlock $der 'CERTIFICATE REQUEST')
-            Rsa     = $Rsa
-            OwnsKey = $ownKey
-            Extensions = $req.CertificateExtensions.Count
+            Der           = $der
+            Pem           = (ConvertTo-PemBlock $der 'CERTIFICATE REQUEST')
+            Rsa           = $(if ($KeyInfo.KeyType -eq 'rsa') { $KeyInfo.Key } else { $null })
+            Key           = $KeyInfo.Key
+            KeyInfo       = $KeyInfo
+            KeyType       = $KeyInfo.KeyType
+            KeyLabel      = $KeyInfo.Label
+            Curve         = $KeyInfo.Curve
+            PqcAlgorithm  = $KeyInfo.PqcAlgorithm
+            HashAlgorithm = $HashAlgorithm
+            OwnsKey       = $ownKey
+            Extensions    = $req.CertificateExtensions.Count
         }
     } catch {
-        if ($ownKey -and $Rsa) { try { $Rsa.Dispose() } catch { } }
+        if ($ownKey -and $KeyInfo -and $KeyInfo.Key) { try { $KeyInfo.Key.Dispose() } catch { } }
         throw
     }
 }
@@ -972,6 +1586,31 @@ function Test-KeyMatchesCert {
     }
 }
 
+function Test-KeyInfoMatchesCert {
+    <# 任意类型的私钥是否与证书公钥配对。
+       RSA 比模数+指数; ECDSA 比未压缩公钥点 (04||X||Y)。
+       后量子证书暂时无法在这里校验 —— 直接说明, 不假装成功。 #>
+    param(
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert,
+        $KeyInfo
+    )
+    if (-not $Cert -or -not $KeyInfo) { return $false }
+    try {
+        switch ($KeyInfo.KeyType) {
+            'rsa' { return (Test-KeyMatchesCert -Cert $Cert -Params $KeyInfo.Key.ExportParameters($false)) }
+            'ecdsa' {
+                $q = $KeyInfo.Key.ExportParameters($false).Q
+                $mine = Join-Bytes @([byte[]]@(0x04), $q.X, $q.Y)
+                $theirs = $Cert.PublicKey.EncodedKeyValue.RawData
+                return (Test-BytesEqual $mine $theirs)
+            }
+        }
+    } catch {
+        return $false
+    }
+    throw (Get-CertText 'err.key.match.unsupported' $KeyInfo.Label)
+}
+
 function Get-CertSummary {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
     $lines = @()
@@ -1109,7 +1748,10 @@ function ConvertFrom-EkuDer {
 }
 
 function Get-CertificateKeySize {
+    <# RSA 返回模长位数, ECDSA 返回曲线位数 (256/384/521), 后量子返回 0 #>
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
+    $info = Get-CertKeyInfo $Cert
+    if ($info.KeySize -gt 0) { return $info.KeySize }
     $parms = Get-RsaPublicParameters $Cert
     if (-not $parms -or -not $parms.Modulus) { return 0 }
     return ($parms.Modulus.Length * 8)
@@ -1173,13 +1815,19 @@ function Get-CertificateProfile {
     $daysLeft = 0
     try { $daysLeft = [int][Math]::Floor(($Cert.NotAfter - (Get-Date)).TotalDays) } catch { }
 
+    $keyInfo = Get-CertKeyInfo $Cert
+
     return [PSCustomObject]@{
         Fields        = $fields
         ExtraDn       = $extraDn
         San           = $san
         Eku           = $eku
         KeyUsage      = $ku
-        KeySize       = (Get-CertificateKeySize $Cert)
+        KeySize       = $keyInfo.KeySize
+        KeyType       = $keyInfo.KeyType
+        KeyLabel      = $keyInfo.Label
+        Curve         = $keyInfo.Curve
+        PqcAlgorithm  = $keyInfo.PqcAlgorithm
         Hash          = $hash
         SubjectText   = (ConvertFrom-DnDer ([byte[]]$Cert.SubjectName.RawData))
         Issuer        = $Cert.Issuer
@@ -1212,7 +1860,9 @@ function Get-CertificateProfileText {
     $lines += (Get-CertText 'renew.label.eku') + ': ' + $Profile.Eku.Count + '  ' + ($Profile.Eku -join ', ')
     $kuList = @($Profile.KeyUsage)
     $lines += (Get-CertText 'renew.label.keyusage') + ': ' + $kuList.Count + '  ' + (Format-KeyUsageText $kuList)
-    $lines += (Get-CertText 'renew.label.keysize') + ': ' + $Profile.KeySize + ' bit'
+    # 密钥那一行: 有 KeyLabel 就写算法本身 (ECDSA P-384 / ML-DSA-65), 比 "384 bit" 有信息量
+    if ($Profile.KeyLabel) { $lines += (Get-CertText 'renew.label.keytype') + ': ' + $Profile.KeyLabel }
+    else { $lines += (Get-CertText 'renew.label.keysize') + ': ' + $Profile.KeySize + ' bit' }
     $hashText = $Profile.Hash
     if ($hashText -eq '') { $hashText = '(unknown)' }
     $lines += (Get-CertText 'renew.label.hash') + ': ' + $hashText
@@ -1298,7 +1948,10 @@ function Invoke-BatchRenew {
         [string]$Password = '',
         [int]$KeySize = 0,
         [string]$Hash = '',
-        [string]$KeyFormat = 'pkcs8',
+        [string]$KeyFormat = '',
+        [string]$KeyType = '',
+        [string]$Curve = '',
+        [string]$PqcAlgorithm = '',
         [switch]$Recurse,
         [switch]$Force,
         [switch]$DryRun,
@@ -1335,6 +1988,8 @@ function Invoke-BatchRenew {
             SanCount = 0
             EkuCount = 0
             KeySize  = 0
+            KeyType  = ''
+            KeyLabel = ''
             Hash     = ''
             Status   = 'failed'
             CsrPath  = ''
@@ -1382,7 +2037,18 @@ function Invoke-BatchRenew {
             if ($hashName -eq '') { $hashName = 'SHA256' }
             $hashName = $hashName.ToUpperInvariant()
             if ($hashName -eq 'SHA1') { $hashName = 'SHA256' }
-            $res.KeySize = $size
+
+            # 密钥类型默认沿用旧证书 (RSA 换回 RSA, ECDSA 换回同曲线), 显式参数才覆盖
+            $certKey = Get-CertKeyInfo $cert
+            $wantType = $KeyType
+            if ($wantType -eq '') { $wantType = $certKey.KeyType }
+            if ($wantType -eq '' -or $wantType -eq 'unknown') { $wantType = 'rsa' }
+            $wantCurve = $Curve
+            if ($wantCurve -eq '') { $wantCurve = $certKey.Curve }
+            $wantPqc = $PqcAlgorithm
+            if ($wantPqc -eq '') { $wantPqc = $certKey.PqcAlgorithm }
+
+            $res.KeyType = (Resolve-KeyType $wantType)
             $res.Hash = $hashName
 
             $baseName = Get-SafeFileName $cn
@@ -1412,15 +2078,17 @@ function Invoke-BatchRenew {
                     if ($v -ne '') { $flds[$k] = $v }
                 }
                 $ku = @($prof.KeyUsage)
-                $req = New-CsrRequest -Fields $flds -EkuOids $eku -SanEntries $san -KeyUsage $ku `
-                           -KeySize $size -HashAlgorithm $hashName
+                $keyInfo = New-CsrKey -KeyType $wantType -KeySize $size -Curve $wantCurve -PqcAlgorithm $wantPqc
                 try {
-                    $parms = $req.Rsa.ExportParameters($true)
+                    $req = New-CsrRequest -Fields $flds -EkuOids $eku -SanEntries $san -KeyUsage $ku `
+                               -HashAlgorithm $hashName -KeyInfo $keyInfo
+                    $res.KeySize = $keyInfo.KeySize
+                    $res.KeyLabel = $req.KeyLabel
+                    Write-TextFileNoBom $csrPath $req.Pem
+                    Write-TextFileNoBom $keyPath (Export-CsrKeyText $keyInfo $KeyFormat)
                 } finally {
-                    try { $req.Rsa.Dispose() } catch { }
+                    try { $keyInfo.Key.Dispose() } catch { }
                 }
-                Write-TextFileNoBom $csrPath $req.Pem
-                Write-TextFileNoBom $keyPath (ConvertTo-PemPrivateKey $parms $KeyFormat)
                 $res.Status = 'renewed'
             }
         } catch {
@@ -1479,6 +2147,7 @@ function Write-BatchRenewReport {
             SanCount = $r.SanCount
             EkuCount = $r.EkuCount
             KeySize  = $r.KeySize
+            KeyType  = $r.KeyLabel
             Hash     = $r.Hash
             Source   = $r.Source
             Csr      = $r.CsrPath
@@ -1598,17 +2267,22 @@ function New-RsaForPfxExport {
 }
 
 function New-PfxFromCertAndKey {
-    <# 证书 + 私钥参数 -> PFX 文件。返回到 PFX 的字节数。 #>
+    <# 证书 + 私钥参数 -> PFX 文件。返回到 PFX 的字节数。
+       私钥来源二选一: -Params (RSAParameters, 老接口) 或 -KeyInfo (支持 ECDSA) #>
     param(
         [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert,
-        [System.Security.Cryptography.RSAParameters]$Params,
+        [System.Security.Cryptography.RSAParameters]$Params = (New-Object System.Security.Cryptography.RSAParameters),
         [string]$PfxPath,
         [string]$Password,
         $Chain = @(),
-        [switch]$Portable
+        [switch]$Portable,
+        $KeyInfo = $null
     )
 
     if (-not $Cert) { throw (Get-CertText 'err.cert.missing') }
+    if ($KeyInfo -and $KeyInfo.KeyType -ne 'rsa') {
+        return (New-PfxFromCertAndKeyObject -Cert $Cert -KeyInfo $KeyInfo -PfxPath $PfxPath -Password $Password -Chain $Chain)
+    }
     if (-not $Params.Modulus) { throw (Get-CertText 'err.key.missing') }
 
     $holder = New-RsaForPfxExport -Params $Params -Portable:$Portable
@@ -1636,17 +2310,60 @@ function New-PfxFromCertAndKey {
     }
 }
 
+function New-PfxFromCertAndKeyObject {
+    <# ECDSA / 后量子私钥 + 证书 -> PFX。
+       .NET Framework 的 RSA 路径靠命名 CSP 容器保证私钥可再导出; ECDSA 没有等价做法,
+       在 Windows PowerShell 5.1 上导出会失败 —— 这时给出可照做的替代命令, 不静默产出坏 PFX。 #>
+    param(
+        [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert,
+        $KeyInfo,
+        [string]$PfxPath,
+        [string]$Password,
+        $Chain = @()
+    )
+    $withKey = $null
+    try {
+        if ($KeyInfo.KeyType -eq 'ecdsa') {
+            $withKey = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::CopyWithPrivateKey($Cert, $KeyInfo.Key)
+        } else {
+            $withKey = $Cert.CopyWithPrivateKey($KeyInfo.Key)
+        }
+    } catch {
+        throw (Get-CertText 'err.pfx.copytkey' $KeyInfo.Label ($_.Exception.Message -replace '\s+', ' '))
+    }
+    if (-not $withKey -or -not $withKey.HasPrivateKey) { throw (Get-CertText 'err.pfx.nokey') }
+
+    $col = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+    [void]$col.Add($withKey)
+    foreach ($c in @($Chain)) {
+        if ($c -and $c.Thumbprint -ne $withKey.Thumbprint) { [void]$col.Add($c) }
+    }
+
+    try {
+        $bytes = $col.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $Password)
+    } catch {
+        throw (Get-CertText 'err.pfx.ec.export' $KeyInfo.Label ($_.Exception.Message -replace '\s+', ' '))
+    }
+    if ($PfxPath) {
+        $dir = [System.IO.Path]::GetDirectoryName($PfxPath)
+        if ($dir -and -not [System.IO.Directory]::Exists($dir)) { [void][System.IO.Directory]::CreateDirectory($dir) }
+        [System.IO.File]::WriteAllBytes($PfxPath, $bytes)
+    }
+    return $bytes.Length
+}
+
 # ------------------------------------------------------------
 #  输出辅助
 # ------------------------------------------------------------
 function New-MergedPemText {
-    <# 证书(+链) + 私钥 -> 单个 PEM 文本 #>
+    <# 证书(+链) + 私钥 -> 单个 PEM 文本。私钥来源: -Params (RSA) 或 -KeyInfo (任意类型) #>
     param(
         [System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert,
-        [System.Security.Cryptography.RSAParameters]$Params,
+        [System.Security.Cryptography.RSAParameters]$Params = (New-Object System.Security.Cryptography.RSAParameters),
         $Chain = @(),
         [string]$KeyFormat = 'Pkcs1',
-        [switch]$NoChain
+        [switch]$NoChain,
+        $KeyInfo = $null
     )
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append((ConvertTo-PemCertificate $Cert))
@@ -1655,7 +2372,8 @@ function New-MergedPemText {
             if ($c -and $c.Thumbprint -ne $Cert.Thumbprint) { [void]$sb.Append((ConvertTo-PemCertificate $c)) }
         }
     }
-    [void]$sb.Append((ConvertTo-PemPrivateKey $Params $KeyFormat))
+    if ($KeyInfo) { [void]$sb.Append((Export-CsrKeyText $KeyInfo $KeyFormat)) }
+    else { [void]$sb.Append((ConvertTo-PemPrivateKey $Params $KeyFormat)) }
     return $sb.ToString()
 }
 

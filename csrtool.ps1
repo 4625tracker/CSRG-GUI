@@ -174,8 +174,16 @@ function Resolve-PrivateKey {
 
     if ($KeyPath -ne '') {
         if (-not (Test-Path -LiteralPath $KeyPath)) { throw (Get-CertText 'err.file.notfound' $KeyPath) }
-        $parms = Read-PrivateKeyFile $KeyPath
-        return [PSCustomObject]@{ Params = $parms; Source = (Get-CertText 'cli.key.from.file' $KeyPath) }
+        $ki = Read-PrivateKeyAnyFile $KeyPath
+        $parms = $null
+        if ($ki.KeyType -eq 'rsa') {
+            $parms = $ki.Key.ExportParameters($true)
+        }
+        return [PSCustomObject]@{
+            Params  = $parms
+            KeyInfo = $ki
+            Source  = (Get-CertText 'cli.key.from.file' $KeyPath)
+        }
     }
 
     if (-not (Test-IsWindowsHost)) { return $null }
@@ -266,6 +274,14 @@ function Invoke-NewCsr {
         throw (Get-CertText 'err.hash.unsupported' $hash)
     }
 
+    # 密钥类型 (2.4.0): rsa (默认) / ecdsa / mldsa / slhdsa / composite
+    $keyType = Get-Opt @('keytype', 'keyalg', 'algorithm') 'rsa'
+    $keyType = Resolve-KeyType $keyType
+    $curveOpt = Get-Opt @('curve', 'eccurve') 'P256'
+    $pqcOpt = Get-Opt @('pqc', 'pqcalg', 'pqalgorithm')
+    if ($keyType -eq 'ecdsa') { $curveOpt = ConvertTo-EcCurveName $curveOpt }
+    elseif ($keyType -ne 'rsa') { $pqcOpt = (Resolve-PqcAlgorithm $keyType $pqcOpt).Name }
+
     $keyFormat = Get-KeyFormatOpt
 
     $outText = Get-Opt @('out', 'output')
@@ -291,6 +307,15 @@ function Invoke-NewCsr {
     if ($backend -eq 'certreq' -and $keyFile -ne '') {
         throw (Get-CertText 'cli.param.invalid' '-KeyOut' 'certreq backend keeps the key in a local container')
     }
+    # certreq 的 INF 写不了非 RSA 密钥 (ECDSA_P256 / 复合算法实测全部失败),
+    # 所以选了 ECDSA 或后量子就只能走 .NET 后端, 私钥必须落盘。
+    if ($keyType -ne 'rsa' -and $backend -eq 'certreq') {
+        if ((Get-Opt @('backend')) -ne '') { throw (Get-CertText 'cli.keytype.certreq' (Get-KeyTypeDisplayName $keyType)) }
+        $backend = 'dotnet'
+        Write-Line (Get-CertText 'cli.csr.keytype.dotnet' (Get-KeyTypeDisplayName $keyType)) 'DarkYellow'
+    }
+    if ($keyType -eq 'rsa' -and $keyFormat -eq '') { $keyFormat = 'pkcs1' }
+    if ($keyType -ne 'rsa' -and (Get-Opt @('keyformat')) -eq '') { $keyFormat = 'Pkcs8' }
     # certreq 的 INF 里没法编码 2.5.29.15 (实测 {text}/{hex}/{octet} 都被丢弃),
     # 所以一旦要写密钥用法, 只能走 .NET 后端 —— 私钥也就必须落盘。
     # 没给 -KeyOut 时按 <输出名>.key 自动派生, 不然这个选项就用不了。
@@ -304,6 +329,10 @@ function Invoke-NewCsr {
             $keyFile = Resolve-TargetPath ([System.IO.Path]::ChangeExtension($outFile, '.key')) -Force:(Test-Opt @('force'))
         }
     }
+    if ($keyType -ne 'rsa' -and $keyFile -eq '') {
+        # 非 RSA 密钥本来就只能走 .NET 后端, 私钥必须落盘; 没给 -KeyOut 就按 CSR 名派生
+        $keyFile = Resolve-TargetPath ([System.IO.Path]::ChangeExtension($outFile, '.key')) -Force:(Test-Opt @('force'))
+    }
     if ($backend -eq 'dotnet' -and $keyFile -eq '') {
         throw (Get-CertText 'cli.param.missing' '-KeyOut (required with the dotnet backend)')
     }
@@ -311,6 +340,9 @@ function Invoke-NewCsr {
     Write-Line (Get-CertText 'log.csr.header') 'Cyan'
     Write-Line ((Get-CertText 'csr.subject') + ': ' + (Get-DistinguishedNameText $fields))
     Write-Line (Get-CertText 'log.csr.backend' $backend)
+    if ($keyType -eq 'rsa') { Write-Line (Get-CertText 'log.csr.keytype' ('RSA ' + $keySize + '-bit')) }
+    elseif ($keyType -eq 'ecdsa') { Write-Line (Get-CertText 'log.csr.keytype' ('ECDSA P-' + ($curveOpt -replace '^P', ''))) }
+    else { Write-Line (Get-CertText 'log.csr.keytype' $pqcOpt) }
     Write-Line (Get-CertText 'log.csr.eku' ($ekuList -join ', '))
     if ($kuList.Count -gt 0) { Write-Line (Get-CertText 'cli.csr.keyusage' (Format-KeyUsageText $kuList)) }
     if ($sanList.Count -gt 0) { Write-Line (Get-CertText 'log.csr.san' ($sanList -join ', ')) }
@@ -350,23 +382,23 @@ function Invoke-NewCsr {
     }
 
     # ---- .NET 后端: 私钥由我们生成, 必须落盘 ----
-    $req = New-CsrRequest -Fields $fields -EkuOids $ekuList -SanEntries $sanList -KeyUsage $kuList `
-              -KeySize $keySize -HashAlgorithm $hash
+    $keyInfo = New-CsrKey -KeyType $keyType -KeySize $keySize -Curve $curveOpt -PqcAlgorithm $pqcOpt
     try {
-        $parms = $req.Rsa.ExportParameters($true)
+        $req = New-CsrRequest -Fields $fields -EkuOids $ekuList -SanEntries $sanList -KeyUsage $kuList `
+                  -HashAlgorithm $hash -KeyInfo $keyInfo
+
+        Write-TextFileNoBom $outFile $req.Pem
+        Write-Ok (Get-CertText 'cli.csr.written' $outFile (Get-Item -LiteralPath $outFile).Length)
+
+        Write-TextFileNoBom $keyFile (Export-CsrKeyText $keyInfo $keyFormat)
+        Write-Ok (Get-CertText 'cli.key.written' $keyFile)
+        Write-Line (Get-CertText 'log.csr.keyfilewarn') 'DarkYellow'
+        Write-Line (Get-CertText 'cli.csr.portable.note')
+
+        if (Test-Opt @('verbose')) { Write-Line (Get-CsrSummaryText $req.Der) }
     } finally {
-        try { $req.Rsa.Dispose() } catch { }
+        try { $keyInfo.Key.Dispose() } catch { }
     }
-
-    Write-TextFileNoBom $outFile $req.Pem
-    Write-Ok (Get-CertText 'cli.csr.written' $outFile (Get-Item -LiteralPath $outFile).Length)
-
-    Write-TextFileNoBom $keyFile (ConvertTo-PemPrivateKey $parms $keyFormat)
-    Write-Ok (Get-CertText 'cli.key.written' $keyFile)
-    Write-Line (Get-CertText 'log.csr.keyfilewarn') 'DarkYellow'
-    Write-Line (Get-CertText 'cli.csr.portable.note')
-
-    if (Test-Opt @('verbose')) { Write-Line (Get-CsrSummaryText $req.Der) }
 }
 
 # ============================================================
@@ -575,7 +607,18 @@ function Get-MergeContext {
 
     $resolved = Resolve-PrivateKey -Cert $cert -KeyPath (Get-Opt @('key', 'keyfile')) -AllowMachineStore
     if (-not $resolved) { throw (Get-CertText 'cli.no.key.found') }
-    if (-not (Test-KeyMatchesCert -Cert $cert -Params $resolved.Params)) { throw (Get-CertText 'log.match.bad') }
+
+    # 密钥来源可能是 RSA 参数 (证书存储 / 容器 / PKCS#1), 也可能是 ECDSA / 后量子对象
+    $keyInfo = $resolved.KeyInfo
+    if (-not $keyInfo -and $resolved.Params) {
+        $rsa = [System.Security.Cryptography.RSA]::Create()
+        $rsa.ImportParameters($resolved.Params)
+        $keyInfo = [PSCustomObject]@{
+            KeyType = 'rsa'; Key = $rsa; KeySize = $rsa.KeySize
+            Label = ('RSA ' + $rsa.KeySize + '-bit'); Curve = ''; PqcAlgorithm = ''
+        }
+    }
+    if (-not (Test-KeyInfoMatchesCert -Cert $cert -KeyInfo $keyInfo)) { throw (Get-CertText 'log.match.bad') }
     Write-Line (Get-CertText 'log.verify.pass') 'Green'
     Write-Line $resolved.Source
 
@@ -595,7 +638,7 @@ function Get-MergeContext {
         if ($chain.Count -gt 0) { Write-Line (Get-CertText 'log.chain.count' $chain.Count) }
     }
 
-    return [PSCustomObject]@{ Cert = $cert; Params = $resolved.Params; Chain = $chain }
+    return [PSCustomObject]@{ Cert = $cert; Params = $resolved.Params; KeyInfo = $keyInfo; Chain = $chain }
 }
 
 function Invoke-MergePfx {
@@ -604,8 +647,10 @@ function Invoke-MergePfx {
     $pwd = Get-PasswordOpt -Required -Prompt (Get-CertText 'cli.pw.prompt')
 
     Write-Line (Get-CertText 'log.mode.header' (Get-CertText 'app.title.merge'))
-    $size = New-PfxFromCertAndKey -Cert $ctx.Cert -Params $ctx.Params -PfxPath $outPath `
-                -Password $pwd -Chain $ctx.Chain
+    $pfxArgs = @{ Cert = $ctx.Cert; PfxPath = $outPath; Password = $pwd; Chain = $ctx.Chain }
+    if ($ctx.KeyInfo -and $ctx.KeyInfo.KeyType -ne 'rsa') { $pfxArgs.KeyInfo = $ctx.KeyInfo }
+    else { $pfxArgs.Params = $ctx.Params }
+    $size = New-PfxFromCertAndKey @pfxArgs
     Write-Ok (Get-CertText 'log.out.size' $outPath $size)
 
     $back = ConvertFrom-PfxFile -Path $outPath -Password $pwd
@@ -621,8 +666,15 @@ function Invoke-MergePem {
     $ctx = Get-MergeContext
     $outPath = Resolve-TargetPath (Get-RequiredOpt @('out', 'output') '-Out') -Force:(Test-Opt @('force'))
 
-    $text = New-MergedPemText -Cert $ctx.Cert -Params $ctx.Params -Chain $ctx.Chain `
-                -KeyFormat (Get-KeyFormatOpt) -NoChain:(Test-Opt @('nochain'))
+    $fmt = Get-KeyFormatOpt
+    $pemArgs = @{ Cert = $ctx.Cert; Chain = $ctx.Chain; KeyFormat = $fmt; NoChain = (Test-Opt @('nochain')) }
+    if ($ctx.KeyInfo -and $ctx.KeyInfo.KeyType -ne 'rsa') {
+        $pemArgs.KeyInfo = $ctx.KeyInfo
+        if ((Get-Opt @('keyformat')) -eq '') { $pemArgs.KeyFormat = 'Pkcs8' }
+    } else {
+        $pemArgs.Params = $ctx.Params
+    }
+    $text = New-MergedPemText @pemArgs
     Write-TextFileNoBom $outPath $text
     Write-Ok (Get-CertText 'log.out.size' $outPath (Get-Item -LiteralPath $outPath).Length)
     Write-Line (Get-CertText 'log.pem.note')
