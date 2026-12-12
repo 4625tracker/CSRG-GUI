@@ -81,6 +81,9 @@ try {
         '2.5.29.17', [byte[]](New-SanExtensionDer -Entries @('dns=renew.cli.example.com', 'ipaddress=10.9.8.7')), $false))
     $req2.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
         '2.5.29.37', [byte[]](New-EkuExtensionDer -Oids @('1.3.6.1.5.5.7.3.1', '1.3.6.1.5.5.7.3.2')), $false))
+    # 密钥用法: 续期时应当原样带过去
+    $req2.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
+        '2.5.29.15', [byte[]](New-KeyUsageExtensionDer -Usages @('digitalSignature', 'keyEncipherment')), $true))
     $cert2 = $req2.CreateSelfSigned([datetime]::UtcNow.AddDays(-10), [datetime]::UtcNow.AddDays(60))
 } finally { try { $rsa2.Dispose() } catch { } }
 $pub2 = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert2.RawData)
@@ -226,6 +229,56 @@ foreach ($target in $targets) {
                 $s -match '2\.5\.29\.17' -and
                 $s -match '2\.5\.29\.37' -and
                 $r.Output -match '10\.9\.8\.7')
+    }
+
+    Check 'new-csr writes the key usage extension' {
+        $csr = Join-Path $tmp ('ku_' + $target.Name + '.csr')
+        $key = Join-Path $tmp ('ku_' + $target.Name + '.key')
+        $r = Invoke-Cli @('new-csr', '-CN', 'ku.example.com', '-KeyUsage', 'digitalSignature,keyEncipherment',
+                          '-KeyOut', $key, '-Out', $csr, '-Force')
+        if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
+        $s = Get-CsrSummaryFromFile $csr
+        return ($s -match '2\.5\.29\.15')
+    }
+
+    Check 'new-csr rejects an unknown key usage' {
+        $csr = Join-Path $tmp ('kubad_' + $target.Name + '.csr')
+        $key = Join-Path $tmp ('kubad_' + $target.Name + '.key')
+        $r = Invoke-Cli @('new-csr', '-CN', 'ku.example.com', '-KeyUsage', 'signEverything',
+                          '-KeyOut', $key, '-Out', $csr, '-Force')
+        return ($r.Code -ne 0 -and $r.Output -match '(?i)key usage|密钥用法')
+    }
+
+    Check 'renew reuses the key usage from the certificate' {
+        $csr = Join-Path $tmp ('renewku_' + $target.Name + '.csr')
+        $key = Join-Path $tmp ('renewku_' + $target.Name + '.key')
+        $r = Invoke-Cli @('renew', '-Cert', $renewCertFile, '-Out', $csr, '-KeyOut', $key, '-Force')
+        if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
+        $s = Get-CsrSummaryFromFile $csr
+        return ($s -match '2\.5\.29\.15')
+    }
+
+    Check 'renew -KeyUsage none drops the extension' {
+        $csr = Join-Path $tmp ('renewkn_' + $target.Name + '.csr')
+        $key = Join-Path $tmp ('renewkn_' + $target.Name + '.key')
+        $r = Invoke-Cli @('renew', '-Cert', $renewCertFile, '-KeyUsage', 'none',
+                          '-Out', $csr, '-KeyOut', $key, '-Force')
+        if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
+        $s = Get-CsrSummaryFromFile $csr
+        return ($s -notmatch '2\.5\.29\.15' -and $s -match '2\.5\.29\.17')
+    }
+
+    if (Test-CertReqAvailable) {
+        Check 'new-csr switches to the .NET backend for key usage' {
+            # certreq 的 INF 写不了 2.5.29.15, 不带 -KeyOut 时必须自动换成 .NET 并把私钥落盘
+            $csr = Join-Path $tmp ('kuauto_' + $target.Name + '.csr')
+            $r = Invoke-Cli @('new-csr', '-CN', 'kuauto.example.com', '-KeyUsage', 'digitalSignature',
+                              '-Out', $csr, '-Force')
+            if ($r.Code -ne 0) { throw ('exit=' + $r.Code + ' ' + $r.Output) }
+            $keyAuto = [System.IO.Path]::ChangeExtension($csr, '.key')
+            $s = Get-CsrSummaryFromFile $csr
+            return ($s -match '2\.5\.29\.15' -and (Test-Path -LiteralPath $keyAuto))
+        }
     }
 
     Check 'renew -CN overrides only the common name' {

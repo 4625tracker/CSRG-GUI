@@ -241,6 +241,14 @@ function Invoke-NewCsr {
         $sanList = @($sanRaw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
     }
 
+    # 密钥用法 (2.5.29.15): 位名, 逗号分隔; none 表示不要这个扩展
+    $kuRaw = Get-Opt @('keyusage', 'ku')
+    $kuList = @()
+    if ($kuRaw -ne '') {
+        $kuNames = @($kuRaw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $kuList = @(Resolve-KeyUsageNames $kuNames)
+    }
+
     $keySize = 2048
     $ksText = Get-Opt @('keysize', 'size')
     if ($ksText -ne '') {
@@ -283,6 +291,17 @@ function Invoke-NewCsr {
     if ($backend -eq 'certreq' -and $keyFile -ne '') {
         throw (Get-CertText 'cli.param.invalid' '-KeyOut' 'certreq backend keeps the key in a local container')
     }
+    # certreq 的 INF 里没法编码 2.5.29.15 (实测 {text}/{hex}/{octet} 都被丢弃),
+    # 所以一旦要写密钥用法, 只能走 .NET 后端 —— 私钥也就必须落盘。
+    if ($kuList.Count -gt 0 -and $backend -eq 'certreq') {
+        if ((Get-Opt @('backend')) -ne '') { throw (Get-CertText 'cli.keyusage.certreq') }
+        $backend = 'dotnet'
+        if ($keyFile -eq '') {
+            $keyFile = [System.IO.Path]::ChangeExtension($outFile, '.key')
+            $keyFile = Resolve-TargetPath $keyFile -Force:(Test-Opt @('force'))
+        }
+        Write-Line (Get-CertText 'cli.csr.keyusage.dotnet') 'DarkYellow'
+    }
     if ($backend -eq 'dotnet' -and $keyFile -eq '') {
         throw (Get-CertText 'cli.param.missing' '-KeyOut (required with the dotnet backend)')
     }
@@ -291,6 +310,7 @@ function Invoke-NewCsr {
     Write-Line ((Get-CertText 'csr.subject') + ': ' + (Get-DistinguishedNameText $fields))
     Write-Line (Get-CertText 'log.csr.backend' $backend)
     Write-Line (Get-CertText 'log.csr.eku' ($ekuList -join ', '))
+    if ($kuList.Count -gt 0) { Write-Line (Get-CertText 'cli.csr.keyusage' (Format-KeyUsageText $kuList)) }
     if ($sanList.Count -gt 0) { Write-Line (Get-CertText 'log.csr.san' ($sanList -join ', ')) }
 
     if ($backend -eq 'certreq') {
@@ -328,7 +348,7 @@ function Invoke-NewCsr {
     }
 
     # ---- .NET 后端: 私钥由我们生成, 必须落盘 ----
-    $req = New-CsrRequest -Fields $fields -EkuOids $ekuList -SanEntries $sanList `
+    $req = New-CsrRequest -Fields $fields -EkuOids $ekuList -SanEntries $sanList -KeyUsage $kuList `
               -KeySize $keySize -HashAlgorithm $hash
     try {
         $parms = $req.Rsa.ExportParameters($true)
@@ -391,6 +411,14 @@ function Invoke-Renew {
     }
     if ($eku.Count -eq 0) { $eku = @('1.3.6.1.5.5.7.3.2') }
 
+    # ---- 密钥用法: 默认沿用证书 (证书里没有就保持没有), 显式传参则覆盖 ----
+    $ku = @($prof.KeyUsage)
+    $kuRaw = Get-Opt @('keyusage', 'ku')
+    if ($kuRaw -ne '') {
+        $kuNames = @($kuRaw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $ku = @(Resolve-KeyUsageNames $kuNames)
+    }
+
     # ---- 密钥长度 / 哈希 ----
     $keySize = Get-NearestKeySize $prof.KeySize
     $ksText = Get-Opt @('keysize', 'size')
@@ -428,6 +456,8 @@ function Invoke-Renew {
     }
     if ($san.Count -gt 0) { $newOpt['san'] = ($san -join ',') }
     $newOpt['eku'] = ($eku -join ',')
+    # 空数组也要显式传: 否则 new-csr 会把"证书里本来没有密钥用法"变成"用默认"
+    $newOpt['keyusage'] = ($ku -join ',')
     $newOpt['keysize'] = [string]$keySize
     $newOpt['hash'] = $hash
 

@@ -14,7 +14,7 @@ if (-not (Get-Command Get-CertText -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'CertI18n.ps1')
 }
 
-$script:CertToolVersion = '2.2.2'
+$script:CertToolVersion = '2.3.0'
 
 # ------------------------------------------------------------
 #  平台 / 运行时探测
@@ -348,6 +348,131 @@ function New-EkuExtensionDer {
 }
 
 # ------------------------------------------------------------
+#  密钥用法 (KeyUsage, 2.5.29.15) —— BIT STRING
+#  ------------------------------------------------------------
+#  与 EKU 的区别(老被搞混):
+#      KeyUsage  = 这把"钥匙"允许干什么   (签名 / 加密 / 签证书 ...)
+#      EKU       = 这张"证书"允许用在什么场合 (服务器登录 / 客户端登录 ...)
+#  位序按 RFC 5280: bit0 = 最高位(0x80), 名字用 RFC 里的驼峰写法。
+$script:KeyUsageDefs = @(
+    @{ Name = 'digitalSignature';  Bit = 0 },
+    @{ Name = 'contentCommitment'; Bit = 1 },
+    @{ Name = 'keyEncipherment';   Bit = 2 },
+    @{ Name = 'dataEncipherment';  Bit = 3 },
+    @{ Name = 'keyAgreement';      Bit = 4 },
+    @{ Name = 'keyCertSign';       Bit = 5 },
+    @{ Name = 'cRLSign';           Bit = 6 },
+    @{ Name = 'encipherOnly';      Bit = 7 },
+    @{ Name = 'decipherOnly';      Bit = 8 }
+)
+
+function Get-KeyUsageNameList {
+    return @($script:KeyUsageDefs | ForEach-Object { $_.Name })
+}
+
+function Resolve-KeyUsageNames {
+    <# 用户输入的名字 -> 规范名字 (顺序保持输入顺序, 去重)。
+       容错: 忽略大小写 / - / _ / 空格; 常见别名也认;
+       传 none 表示"不要这个扩展"(返回空数组)。 #>
+    param([string[]]$Usages)
+    $out = @()
+    foreach ($raw in @($Usages)) {
+        $s = ([string]$raw).Trim()
+        if ($s -eq '') { continue }
+        $key = $s.ToLowerInvariant() -replace '[\s_\-]', ''
+        if ($key -eq 'none' -or $key -eq 'off') { return @() }
+        $hit = $null
+        foreach ($def in $script:KeyUsageDefs) {
+            if ($def.Name.ToLowerInvariant() -eq $key) { $hit = $def.Name; break }
+        }
+        if (-not $hit) {
+            switch ($key) {
+                'nonrepudiation' { $hit = 'contentCommitment' }
+                'crl'            { $hit = 'cRLSign' }
+                'certsign'       { $hit = 'keyCertSign' }
+                'signature'      { $hit = 'digitalSignature' }
+                'digitalsig'     { $hit = 'digitalSignature' }
+            }
+        }
+        if (-not $hit) { throw (Get-CertText 'err.keyusage.unknown' $s) }
+        if ($out -notcontains $hit) { $out += $hit }
+    }
+    if (($out -contains 'encipherOnly' -or $out -contains 'decipherOnly') -and $out -notcontains 'keyAgreement') {
+        # RFC 5280: 这两个位只有在 keyAgreement 也置位时才有意义
+        throw (Get-CertText 'err.keyusage.encipher')
+    }
+    return $out
+}
+
+function New-KeyUsageExtensionDer {
+    <# 位名数组 -> KeyUsage 扩展的 DER (extnValue 内容, 即 BIT STRING 的 TLV)
+       编码规则: 有效位之后的补零要记进 unused-bits, 否则 ASN.1 不合法。 #>
+    param([string[]]$Usages)
+    $names = @(Resolve-KeyUsageNames $Usages)
+    if ($names.Count -eq 0) { return $null }
+
+    $maxBit = 0
+    foreach ($n in $names) {
+        foreach ($def in $script:KeyUsageDefs) {
+            if ($def.Name -eq $n -and $def.Bit -gt $maxBit) { $maxBit = $def.Bit }
+        }
+    }
+    $totalBits = $maxBit + 1
+    $byteCount = [int][Math]::Ceiling($totalBits / 8.0)
+    $unused    = ($byteCount * 8) - $totalBits
+
+    $bytes = New-Object byte[] $byteCount
+    foreach ($n in $names) {
+        foreach ($def in $script:KeyUsageDefs) {
+            if ($def.Name -ne $n) { continue }
+            $idx = [int][Math]::Floor($def.Bit / 8)
+            $pos = 7 - ($def.Bit % 8)
+            $bytes[$idx] = $bytes[$idx] -bor [byte](1 -shl $pos)
+        }
+    }
+    $payload = Join-Bytes @([byte[]]@([byte]$unused), $bytes)
+    return ,(Join-Bytes @([byte[]]@(0x03), (ConvertTo-DerLength $payload.Length), $payload))
+}
+
+function ConvertFrom-KeyUsageDer {
+    <# KeyUsage 扩展的 DER -> 位名数组 (按位序)。解析不了返回空数组。 #>
+    param([byte[]]$Der)
+    $out = @()
+    if ($null -eq $Der -or $Der.Length -lt 3) { return $out }
+    try {
+        $p = 0
+        $el = Read-DerElement $Der ([ref]$p)
+        if ($el.Tag -ne 0x03 -or $el.Value.Length -lt 2) { return $out }
+        $unused = [int]$el.Value[0]
+        if ($unused -lt 0 -or $unused -gt 7) { return $out }
+        $body = New-Object byte[] ($el.Value.Length - 1)
+        [Array]::Copy($el.Value, 1, $body, 0, $body.Length)
+        $meaningful = ($body.Length * 8) - $unused
+        foreach ($def in $script:KeyUsageDefs) {
+            if ($def.Bit -ge $meaningful) { continue }
+            $idx = [int][Math]::Floor($def.Bit / 8)
+            $pos = 7 - ($def.Bit % 8)
+            if (($body[$idx] -band [byte](1 -shl $pos)) -ne 0) { $out += $def.Name }
+        }
+    } catch { }
+    return $out
+}
+
+function Format-KeyUsageText {
+    <# 位名数组 -> 给人看的文字 (按当前语言) #>
+    param([string[]]$Usages)
+    $parts = @()
+    foreach ($u in @($Usages)) {
+        if (([string]$u) -eq '') { continue }
+        $t = Get-CertText ('keyusage.' + $u)
+        if ($t -eq ('keyusage.' + $u)) { $t = [string]$u }
+        $parts += $t
+    }
+    if ($parts.Count -eq 0) { return Get-CertText 'keyusage.none' }
+    return ($parts -join ', ')
+}
+
+# ------------------------------------------------------------
 #  PKCS#1 <-> RSAParameters
 # ------------------------------------------------------------
 function ConvertFrom-Pkcs1Rsa {
@@ -547,6 +672,7 @@ function New-CsrRequest {
         [hashtable]$Fields,
         [string[]]$EkuOids = @(),
         [string[]]$SanEntries = @(),
+        [string[]]$KeyUsage = @(),
         [int]$KeySize = 2048,
         [string]$HashAlgorithm = 'SHA256',
         $Rsa = $null
@@ -574,6 +700,12 @@ function New-CsrRequest {
         if ($eku) {
             [void]$req.CertificateExtensions.Add(
                 [System.Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.37', [byte[]]$eku, $false))
+        }
+        $ku = New-KeyUsageExtensionDer $KeyUsage
+        if ($ku) {
+            # RFC 5280: 证书里带 KeyUsage 时 SHOULD 标 critical, 否则 CA/校验方容易忽视它
+            [void]$req.CertificateExtensions.Add(
+                [System.Security.Cryptography.X509Certificates.X509Extension]::new('2.5.29.15', [byte[]]$ku, $true))
         }
 
         $der = $req.CreateSigningRequest()
@@ -1012,6 +1144,10 @@ function Get-CertificateProfile {
     $ekuDer = Get-CertExtensionRawData $Cert '2.5.29.37'
     if ($ekuDer) { $eku = @(ConvertFrom-EkuDer $ekuDer) }
 
+    $ku = @()
+    $kuDer = Get-CertExtensionRawData $Cert '2.5.29.15'
+    if ($kuDer) { $ku = @(ConvertFrom-KeyUsageDer $kuDer) }
+
     $hash = ''
     try { $hash = ConvertFrom-SignatureOidToHash $Cert.SignatureAlgorithm.Value } catch { }
     if ($hash -eq '') {
@@ -1033,6 +1169,7 @@ function Get-CertificateProfile {
         ExtraDn       = $extraDn
         San           = $san
         Eku           = $eku
+        KeyUsage      = $ku
         KeySize       = (Get-CertificateKeySize $Cert)
         Hash          = $hash
         SubjectText   = (ConvertFrom-DnDer ([byte[]]$Cert.SubjectName.RawData))
@@ -1064,6 +1201,8 @@ function Get-CertificateProfileText {
     $lines += (Get-CertText 'cert.subject') + ': ' + $Profile.SubjectText
     $lines += (Get-CertText 'renew.label.san') + ': ' + $Profile.San.Count + '  ' + ($Profile.San -join '; ')
     $lines += (Get-CertText 'renew.label.eku') + ': ' + $Profile.Eku.Count + '  ' + ($Profile.Eku -join ', ')
+    $kuList = @($Profile.KeyUsage)
+    $lines += (Get-CertText 'renew.label.keyusage') + ': ' + $kuList.Count + '  ' + (Format-KeyUsageText $kuList)
     $lines += (Get-CertText 'renew.label.keysize') + ': ' + $Profile.KeySize + ' bit'
     $hashText = $Profile.Hash
     if ($hashText -eq '') { $hashText = '(unknown)' }
@@ -1263,7 +1402,8 @@ function Invoke-BatchRenew {
                     if ($k -eq 'CN') { $v = $cn }
                     if ($v -ne '') { $flds[$k] = $v }
                 }
-                $req = New-CsrRequest -Fields $flds -EkuOids $eku -SanEntries $san `
+                $ku = @($prof.KeyUsage)
+                $req = New-CsrRequest -Fields $flds -EkuOids $eku -SanEntries $san -KeyUsage $ku `
                            -KeySize $size -HashAlgorithm $hashName
                 try {
                     $parms = $req.Rsa.ExportParameters($true)

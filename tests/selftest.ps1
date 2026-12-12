@@ -361,6 +361,8 @@ function New-TestCertWithExtensions {
             '2.5.29.17', [byte[]](New-SanExtensionDer -Entries $sanEntries), $false))
         $req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
             '2.5.29.37', [byte[]](New-EkuExtensionDer -Oids $ekuOids), $false))
+        $req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
+            '2.5.29.15', [byte[]](New-KeyUsageExtensionDer -Usages @('digitalSignature', 'keyEncipherment')), $true))
         $cert = $req.CreateSelfSigned([datetime]::UtcNow.AddDays(-1), [datetime]::UtcNow.AddDays(90))
     } finally {
         try { $rsa.Dispose() } catch { }
@@ -504,9 +506,86 @@ Check 'batch report CSV lists every input file' {
 }
 
 # ------------------------------------------------------------
+#  密钥用法 (KeyUsage / 2.5.29.15)
+# ------------------------------------------------------------
+Write-Host '[9] key usage' -ForegroundColor Cyan
+
+function Get-TestHex {
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { return '' }
+    return (($Bytes | ForEach-Object { $_.ToString('X2') }) -join ' ')
+}
+
+Check 'key usage DER uses the RFC 5280 bit layout' {
+    # digitalSignature=bit0, keyEncipherment=bit2 -> 1010 0000, 剩 5 个补零位
+    $a = Get-TestHex (New-KeyUsageExtensionDer -Usages @('digitalSignature', 'keyEncipherment'))
+    # keyCertSign=bit5, cRLSign=bit6 -> 0000 0110
+    $b = Get-TestHex (New-KeyUsageExtensionDer -Usages @('keyCertSign', 'cRLSign'))
+    return ($a -eq '03 02 05 A0' -and $b -eq '03 02 01 06')
+}
+
+Check 'key usage DER records the trailing unused bits' {
+    # keyAgreement=bit4 + decipherOnly=bit8 → 两个字节, 最后 7 位是补零
+    $h = Get-TestHex (New-KeyUsageExtensionDer -Usages @('keyAgreement', 'decipherOnly'))
+    return ($h -eq '03 03 07 08 80')
+}
+
+Check 'key usage round-trips through DER' {
+    $names = @('digitalSignature', 'keyAgreement', 'cRLSign')
+    $der = New-KeyUsageExtensionDer -Usages $names
+    $back = @(ConvertFrom-KeyUsageDer $der)
+    return ($back.Count -eq 3 -and ($back -join ',') -eq ($names -join ','))
+}
+
+Check 'key usage rejects unknown and dependent bits' {
+    $bad = 0
+    try { $null = New-KeyUsageExtensionDer -Usages @('signEverything') } catch { $bad++ }
+    # encipherOnly / decipherOnly 单独出现不符合 RFC 5280
+    try { $null = New-KeyUsageExtensionDer -Usages @('decipherOnly') } catch { $bad++ }
+    # 别名与大小写要认
+    $ok = @(Resolve-KeyUsageNames @('NONREPUDIATION', 'CRL Sign'))
+    return ($bad -eq 2 -and ($ok -join ',') -eq 'contentCommitment,cRLSign')
+}
+
+Check 'CSR carries the key usage extension' {
+    $req = New-CsrRequest -Fields @{ CN = 'ku.example.com' } `
+              -KeyUsage @('digitalSignature', 'keyEncipherment') -HashAlgorithm 'SHA256'
+    try {
+        $summary = Get-CsrSummaryText $req.Der
+    } finally {
+        try { $req.Rsa.Dispose() } catch { }
+    }
+    return ($summary -match '2\.5\.29\.15')
+}
+
+Check 'profile reports the key usage of a certificate' {
+    $cert = New-TestCertWithExtensions 'ku-profile.example.com'
+    $p = Get-CertificateProfile $cert
+    $ku = @($p.KeyUsage)
+    return ($ku.Count -eq 2 -and ($ku -contains 'digitalSignature') -and ($ku -contains 'keyEncipherment') -and
+            (Format-KeyUsageText $ku) -match ',' )
+}
+
+Check 'every key usage has zh and en text' {
+    $bad = @()
+    $prev = $script:CertLang
+    foreach ($lang in @('zh', 'en')) {
+        Set-CertLanguage $lang
+        foreach ($def in $script:KeyUsageDefs) {
+            $k = 'keyusage.' + $def.Name
+            $t = Get-CertText $k
+            if ($t -eq $k -or $t -eq '') { $bad += ($lang + ':' + $k) }
+        }
+    }
+    if ($prev) { Set-CertLanguage $prev } else { Set-CertLanguage 'auto' }
+    if ($bad.Count -gt 0) { throw ('missing text: ' + ($bad -join ', ')) }
+    $true
+}
+
+# ------------------------------------------------------------
 #  编码规则 (这个项目踩过的坑, 必须由测试守住)
 # ------------------------------------------------------------
-Write-Host '[9] file encodings' -ForegroundColor Cyan
+Write-Host '[10] file encodings' -ForegroundColor Cyan
 
 Check 'every .ps1 is UTF-8 with BOM' {
     $bad = @()

@@ -18,6 +18,8 @@
         进程内生成密钥, 私钥写成 <文件名>-key.pem,
         完全不碰任何证书存储。
         ★ 勾上它就再也不用担心"重开工具找不到私钥"。
+        ★ 勾「密钥用法」时也会强制走这个后端 —— certreq 的请求
+          文件格式表达不了 KeyUsage (2.5.29.15)。
 
 【3】中英文界面
     顶部菜单「语言 (Language)」直接切换, 窗口自动重建。
@@ -31,6 +33,7 @@
         pwsh ./csrtool.ps1 renew -Cert issued.cer -Out ./renew.req -KeyOut ./renew.key
         pwsh ./csrtool.ps1 merge-pfx -Cert issued.cer -Key nas.key -Out nas.pfx -Password 口令
         pwsh ./csrtool.ps1 split-pfx nas.pfx -Password 口令 -Out ./out
+        pwsh ./csrtool.ps1 renew -Cert issued.cer -KeyUsage digitalSignature -Out ./r.req -KeyOut ./r.pem
 
 【5】文件结构
     底层库移到 lib\ 目录 (CertCore / CertWindows / CertI18n),
@@ -62,7 +65,24 @@
      服务器证书 (网站 TLS)        →  勾「服务器身份验证」+ 填 SAN
      代码签名                    →  勾「代码签名」
 
-3) 密钥选项
+3) 密钥用法 KeyUsage (可多选)        ★2.3.0 新增★
+   和上面的 EKU 是两件事:
+       EKU       这张证书"能用在什么场合"
+       KeyUsage  这把私钥"允许干什么"
+   默认一个都不勾 —— 不带该扩展, 让签发方按证书模板自己决定。
+   常用组合:
+     服务器证书 (网站 TLS)  →  数字签名 + 密钥加密
+     客户端证书 (mTLS)      →  数字签名
+     代码签名               →  数字签名
+     中间 CA / 根 CA        →  签发证书 + CRL 签名
+   三个注意点:
+     · 勾了任意一项, 生成时会自动改用 .NET 后端, 并同时写出私钥文件
+       (certreq 的请求格式表达不了这个扩展)
+     · 「只加密 / 只解密」必须和「密钥协商」一起勾, 单独勾会被拒绝
+     · 想给 CA 用而勾了「签发证书」, 记得 EKU 那边也要选对
+   详见下面「密钥用法 (KeyUsage)」一节。
+
+4) 密钥选项
    密钥长度   2048 够用
    密钥可导出 建议勾上, 否则以后没法备份成 pfx
    ★ 机器密钥存储 ★
@@ -72,11 +92,11 @@
        否则会报 0x80090010 NTE_PERM 错误。
        给网站/服务用的 → 勾; 给自己的用户证书 → 不勾
 
-4) 主题备用名称 SAN
+5) 主题备用名称 SAN
    服务器证书必填 (现代浏览器不看 CN, 只认 SAN)
    支持 DNS域名 / IP地址 / Email / UPN / URL
 
-5) 输出
+6) 输出
    默认在桌面生成 request.req
    点「生成 CSR」完成, 私钥留在本机证书存储里, 不进文件
 
@@ -173,6 +193,65 @@
     · 一个坏证书不会毁掉整批 —— 只记一行 failed, 其余照常跑完。
     · 同名证书自动加序号 (-2 / -3), 不会互相覆盖。
     · 报告 CSV 用 UTF-8 带 BOM, Excel 双击打开中文不乱码。
+
+================================================================
+  密钥用法 (KeyUsage): 私钥允许干什么        ★2.3.0 新增★
+================================================================
+
+【它和 EKU 有什么区别】
+  EKU (扩展密钥用法)   这张证书"能用在哪些场合",
+                        比如只做服务器认证, 或只做客户端认证。
+  KeyUsage (密钥用法)  这把私钥"允许做什么动作",
+                        比如只能签名, 只能加密, 或者两者都行。
+  两个都写清楚, 有些客户端才肯握手。不过要注意: 大多数公共 CA
+  是按证书模板自己填 KeyUsage 的, CSR 里写了也可能被忽略 ——
+  真正需要自己写 KeyUsage 的场合是: 自建 CA、内部 PKI、
+  给设备/网关手工签发证书。
+
+【9 个位分别是什么意思】
+  数字签名      digitalSignature    签名验身份 (TLS 握手签名、代码签名)
+  内容承诺      contentCommitment   不可否认签名, 比"数字签名"更严
+  密钥加密      keyEncipherment     用公钥加密对称密钥 (RSA 密钥交换)
+  数据加密      dataEncipherment    直接加密数据, 很少用
+  密钥协商      keyAgreement        协商共享密钥 (ECDH 这类用法)
+  签发证书      keyCertSign         签子证书 —— 只有 CA 才该选
+  CRL 签名      cRLSign             签作废列表 —— 只有 CA 才该选
+  只加密        encipherOnly        配合密钥协商: 只用于加密
+  只解密        decipherOnly        配合密钥协商: 只用于解密
+
+【常用组合】
+  网站 TLS 服务器    数字签名 + 密钥加密
+  mTLS 客户端        数字签名
+  代码签名           数字签名 (需要不可否认时再加内容承诺)
+  中间 CA / 根 CA    签发证书 + CRL 签名
+
+【图形界面怎么用】
+  「生成 CSR」页的第 3 组「密钥用法」, 勾几项就是几项:
+     · 全部不勾 (默认)   → CSR 里不带 2.5.29.15 扩展
+     · 勾了任意一项     → 自动切到 .NET 后端, 同时写出私钥文件
+  续期时点「从证书回填 (续期)」, 旧证书里的 KeyUsage 会自动勾回来。
+
+【命令行怎么用】
+  pwsh ./csrtool.ps1 new-csr -CN www.example.com -KeyUsage digitalSignature,keyEncipherment -KeyOut www.pem
+  pwsh ./csrtool.ps1 renew -Cert issued.cer -KeyUsage digitalSignature -Out r.req -KeyOut r.pem
+
+  去掉这个扩展 (续期时旧证书有、新证书不想要):
+  pwsh ./csrtool.ps1 renew -Cert issued.cer -KeyUsage none -Out r.req -KeyOut r.pem
+
+  位名 (逗号分隔, 不区分大小写):
+     digitalSignature / contentCommitment / keyEncipherment /
+     dataEncipherment / keyAgreement / keyCertSign / cRLSign /
+     encipherOnly / decipherOnly
+  也认别名: nonRepudiation (= 内容承诺), 以及 "CRL Sign"、"key cert sign"
+  这类带空格的写法。写 none / off, 或者干脆不写 -KeyUsage, 都是不带该扩展。
+
+【为什么必须切成 .NET 后端】
+  certreq 的请求文件格式里没有 KeyUsage 的位置:
+     [NewRequest] KeyUsage=0xA0            被静默忽略, 不报错
+     [Extensions] 2.5.29.15="{hex}..."     直接报错
+  所以这个扩展只能由代码自己拼 DER, 再直接生成 CSR。
+  换后端还有个副作用: 私钥不再留在密钥容器里, 而是写成文件存放 ——
+  其实这样更可控, 备份和迁移都不会丢。
 
 ================================================================
   标签页 2 : 合并 / 拆解     ★新增★

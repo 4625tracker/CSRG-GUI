@@ -1,4 +1,4 @@
-﻿# 证书工具箱 Certificate Toolkit
+# 证书工具箱 Certificate Toolkit
 
 [![tests](https://github.com/4625tracker/CSRG-GUI/actions/workflows/tests.yml/badge.svg)](https://github.com/4625tracker/CSRG-GUI/actions/workflows/tests.yml)
 
@@ -34,6 +34,9 @@
   - `certreq`（Windows 默认）—— 私钥留在本机密钥容器。
   - `.NET`（**可移植模式**）—— 进程内生成密钥并写成 `<名字>-key.pem`，
     完全不碰任何证书存储。
+
+  > `certreq` 的请求文件格式写不出 `KeyUsage`，所以勾了密钥用法时会自动切到
+  > `.NET` 后端，并把私钥一并写成文件 —— 否则私钥留在容器里、证书却少一个扩展。
 - **续期（新）** —— 拿已签发的 `.cer` / `.pfx` 直接反解主题、SAN、EKU、
   密钥长度和签名哈希，一键回填申请表单或直接生成续期 CSR。
   证书本身就是申请信息的存档，续期不该靠手抄。
@@ -48,6 +51,12 @@
   最后输出 `renew-report.csv` 存档。`-DryRun` 只看计划不落盘。
   目录里有 PFX 时，图形界面会先问一次密码（命令行用 `-Password`）。
   图形界面里走菜单 **工具 → 批量续期 (整个文件夹)…**。
+- **密钥用法 (KeyUsage)（新）** —— 除了 EKU，还能在 CSR 里直接带上
+  `2.5.29.15`：数字签名 / 不可否认 / 密钥加密 / 数据加密 / 密钥协商 /
+  签发证书 / CRL 签名 / 只加密 / 只解密。不选就不带该扩展（交给签发方决定）。
+  典型组合：TLS 服务器 = 数字签名 + 密钥加密；客户端认证 = 数字签名。
+  `keyAgreement` 必须搭配「密钥协商」才符合 RFC 5280，
+  工具会自动补齐并拒绝 `encipherOnly` / `decipherOnly` 单独出现。
 - **合并 / 拆解**
   - 证书 + 本机私钥 → PFX
   - 证书 + 私钥文件 → PFX
@@ -89,9 +98,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\CertToolkit.ps1
 ```
 
 两个标签页：**生成 CSR** 与 **合并 / 拆解**。
+「生成 CSR」页上另有一组 **密钥用法 (KeyUsage)** 复选框，默认全不勾；
+勾上就会把 `2.5.29.15` 写进 CSR（这时会自动切到 `.NET` 后端并生成私钥文件，
+因为 `certreq` 的请求格式表达不了这个扩展）。
 「生成 CSR」页上还有一个 **从证书回填 (续期)** 按钮：选一张已签发的
-`.cer` / `.pfx`（PFX 会让你输密码），它会把主题、SAN、EKU、密钥长度和哈希
-自动填进表单，然后照常点「生成 CSR」即可 —— 续期**默认换新私钥**，
+`.cer` / `.pfx`（PFX 会让你输密码），它会把主题、SAN、EKU、密钥用法、
+密钥长度和哈希自动填进表单，然后照常点「生成 CSR」即可 —— 续期**默认换新私钥**，
 要用回旧私钥就走「合并 / 拆解」页。
 窗口顶部菜单还有 **工具 → 批量续期 (整个文件夹)…**：选源目录和输出目录，
 它会把目录里每张证书都续成一份 CSR（进度写左下角日志，结果另存一份
@@ -129,6 +141,7 @@ pwsh ./csrtool.ps1 --help
 | `serve` | 交互菜单（无参数时的默认行为） |
 
 通用选项：`-Language zh|en`、`-Help`、`-Version`、`-Force`。
+`new-csr` / `renew` 还接受 `-KeyUsage`（逗号分隔的位名，或 `none` 表示不带该扩展）。
 
 ### 示例
 
@@ -167,6 +180,14 @@ pwsh ./csrtool.ps1 renew-batch ./certs -Out ./renewed -Password 'change-me'
 
 # 先看看会做什么, 一个文件都不写
 pwsh ./csrtool.ps1 renew-batch ./certs -Out ./renewed -DryRun
+
+# 带密钥用法: TLS 服务器证书 = 数字签名 + 密钥加密
+pwsh ./csrtool.ps1 new-csr -CN www.example.com -KeyUsage digitalSignature,keyEncipherment `
+     -KeyOut ./www.key -Out ./www.req
+
+# 续期时改密钥用法 (其余照旧); 用 none 去掉该扩展
+pwsh ./csrtool.ps1 renew -Cert ./issued.cer -KeyUsage digitalSignature `
+     -Out ./renewed.req -KeyOut ./renewed.key
 ```
 
 ## 几个关键实现细节
@@ -182,6 +203,13 @@ OID=1.3.6.1.5.5.7.3.1
 `2.5.29.37 = "{text}A&{text}B"`、重复的 `[Extensions]` 行、`OID=A,B`
 都会以不同的错误失败。而 SAN 恰恰相反，它**可以**用 `&` 连接 ——
 这两个扩展不对称，是很常见的坑。
+
+**KeyUsage 为什么只能走 .NET 后端。** `certreq` 的请求文件里没有
+`KeyUsage` 的位置（`[NewRequest] KeyUsage=0xA0` 会被静默忽略，
+`[Extensions] 2.5.29.15="{hex}..."` 会直接报错），所以这个扩展只能由
+代码手写 DER 并直接生成 CSR。位编码本身有两个细节：首字节是 bit7→bit0，
+最后声明"补零位数"必须精确（例如 `digitalSignature+keyEncipherment`
+= `03 02 05 A0`，末字节剩余 5 个补零位）。
 
 **可再导出的 PFX。** 用无参 `RSACryptoServiceProvider` 创建密钥，
 打包出的 PFX 私钥以后**导不出来**（`ExportParameters(true)` 报

@@ -78,6 +78,16 @@ $script:EkuDefs = @(
     @{ Key = 'eku.rdp';          Oid = '1.3.6.1.4.1.311.54.1.2';   Default = $false }
 )
 
+# 密钥用法 (KeyUsage / 2.5.29.15): 位名与界面文案。
+# 与上面的 EKU 是两回事: EKU 说"这张证书能用在什么场合",
+# KeyUsage 说"这把私钥允许干什么"。默认一个都不勾 —— 不带该扩展, 交给签发方决定。
+#
+# ★ 位序表 (Name + Bit) 只在 lib/CertCore.ps1 里定义一份, 这里**不能**再定义同名变量:
+#   CertHelper.ps1 是 dot-source 进来的, 所有代码共享同一个 script 作用域,
+#   这里再写 $script:KeyUsageDefs 就会把带 Bit 的那份覆盖掉 —— 结果所有位都算成 0,
+#   勾"数字签名+密钥加密"生成出来的却是别的位 (2.3.0 开发时踩过)。
+$script:KeyUsageNames = @(Get-KeyUsageNameList)
+
 # SAN 类型: 显示文字 -> certreq/内部使用的前缀
 $script:SanTypes = @(
     @{ LabelKey = 'csr.san.dns';   Prefix = 'dns'       },
@@ -280,6 +290,15 @@ function Get-SelectedEkuOids {
     return $ekus
 }
 
+function Get-SelectedKeyUsages {
+    $out = @()
+    foreach ($name in $script:KeyUsageNames) {
+        $cb = $script:Ctl.KuChecks[$name]
+        if ($cb -and $cb.Checked) { $out += $name }
+    }
+    return $out
+}
+
 function Test-PortableMode {
     $cb = $script:Ctl.cbPortable
     return ($cb -and $cb.Checked)
@@ -319,9 +338,10 @@ function Get-InfPreviewText {
     <# 生成预览内容: certreq 模式下是 INF, 可移植模式下是等价的摘要 #>
     $fields = Get-SubjectFields
     $ekus = @(Get-SelectedEkuOids)
+    $kus = @(Get-SelectedKeyUsages)
     $san = @($script:SanEntries)
 
-    if ((-not (Test-PortableMode)) -and (Test-CertReqAvailable)) {
+    if ((-not (Test-PortableMode)) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0)) {
         return (Build-InfContent -Subject $fields -EkuOids $ekus `
                   -KeyLength ([int]$script:Ctl.cbKeyLen.SelectedItem) `
                   -HashAlg ([string]$script:Ctl.cbHash.SelectedItem) `
@@ -332,6 +352,10 @@ function Get-InfPreviewText {
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine((Get-CertText 'csr.group.subject') + ': ' + (Get-DistinguishedNameText $fields))
     [void]$sb.AppendLine((Get-CertText 'csr.group.eku') + ': ' + ($ekus -join ', '))
+    if ($kus.Count -gt 0) {
+        [void]$sb.AppendLine((Get-CertText 'csr.log.keyusage' (Format-KeyUsageText $kus)))
+        [void]$sb.AppendLine((Get-CertText 'csr.log.keyusage.dotnet'))
+    }
     if ($san.Count -gt 0) {
         [void]$sb.AppendLine((Get-CertText 'csr.label.sanvalue') + ': ' + ($san -join ', '))
     }
@@ -387,6 +411,9 @@ function Reset-CsrForm {
     $script:SanEntries.Clear()
     foreach ($oid in $script:Ctl.EkuChecks.Keys) {
         $script:Ctl.EkuChecks[$oid].Checked = ($oid -eq '1.3.6.1.5.5.7.3.2')
+    }
+    if ($script:Ctl.KuChecks) {
+        foreach ($name in $script:Ctl.KuChecks.Keys) { $script:Ctl.KuChecks[$name].Checked = $false }
     }
     $script:Ctl.cbKeyLen.SelectedIndex = 0
     $script:Ctl.cbHash.SelectedIndex = 0
@@ -481,6 +508,13 @@ function Import-CertToCsrForm {
         else { $custom += $oid }
     }
     if ($custom.Count -gt 0) { $script:Ctl.tbCustomOid.Text = ($custom -join ',') }
+
+    # 密钥用法: 证书里有哪几位就勾哪几位 (没有该扩展时保持全空)
+    if ($script:Ctl.KuChecks) {
+        foreach ($name in $script:Ctl.KuChecks.Keys) {
+            $script:Ctl.KuChecks[$name].Checked = (@($prof.KeyUsage) -contains $name)
+        }
+    }
 
     $ks = Get-NearestKeySize $prof.KeySize
     $ksIdx = [Array]::IndexOf(@('2048', '3072', '4096'), [string]$ks)
@@ -707,6 +741,7 @@ function Invoke-GenerateCsr {
     if ($ekus.Count -eq 0) {
         if ((Show-Msg (Get-CertText 'msg.eku.none') (Get-CertText 'ui.warning') 'YesNo' 'Warning') -ne 'Yes') { return }
     }
+    $kus = @(Get-SelectedKeyUsages)
 
     $outFile = $script:Ctl.tbOut.Text.Trim()
     if ($outFile -eq '') {
@@ -715,7 +750,9 @@ function Invoke-GenerateCsr {
     }
 
     $portable = Test-PortableMode
-    $useCertReq = (-not $portable) -and (Test-CertReqAvailable)
+    # certreq 的 INF 无法编码 2.5.29.15, 所以勾了密钥用法就必须走 .NET (私钥落成 .key 文件)
+    $kuForcesDotnet = ($kus.Count -gt 0) -and (-not $portable) -and (Test-CertReqAvailable)
+    $useCertReq = (-not $portable) -and (Test-CertReqAvailable) -and ($kus.Count -eq 0)
 
     # ---- 覆盖确认 ----
     if (Test-Path -LiteralPath $outFile) {
@@ -751,6 +788,7 @@ function Invoke-GenerateCsr {
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.header') 'Navy'
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.output' (Split-Path $outFile -Leaf))
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.eku' ($ekus -join ', '))
+    if ($kus.Count -gt 0) { Write-Log $script:Ctl.log1 (Get-CertText 'csr.log.keyusage' (Format-KeyUsageText $kus)) }
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.key' $keySize $hash $script:Ctl.cbMachine.Checked)
     if ($san.Count -gt 0) { Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.san' ($san -join ', ')) }
     Write-Log $script:Ctl.log1 (Get-CertText 'log.csr.backend' $(if ($useCertReq) { 'certreq' } else { '.NET' }))
@@ -802,7 +840,10 @@ function Invoke-GenerateCsr {
             }
         } else {
             # ---------- .NET: 私钥写成文件 ----------
-            $req = New-CsrRequest -Fields $fields -EkuOids $ekus -SanEntries $san `
+            if ($kuForcesDotnet) {
+                Write-Log $script:Ctl.log1 (Get-CertText 'csr.log.keyusage.dotnet') 'DarkOrange'
+            }
+            $req = New-CsrRequest -Fields $fields -EkuOids $ekus -SanEntries $san -KeyUsage $kus `
                       -KeySize $keySize -HashAlgorithm $hash
             try {
                 $parms = $req.Rsa.ExportParameters($true)
@@ -1220,6 +1261,8 @@ function New-MainForm {
     # ================= 标签页 1 =================
     $tab1 = New-Object System.Windows.Forms.TabPage
     $tab1.Text = '  ' + (Get-CertText 'app.title.csr') + '  '
+    # 内容比窗口高 (1366x768 的本子更明显) —— 打开滚动, 别把按钮挤出屏幕
+    $tab1.AutoScroll = $true
     $tabs.TabPages.Add($tab1)
 
     $y = 12
@@ -1282,6 +1325,30 @@ function New-MainForm {
     $grpEku.Controls.Add((New-Hint (Get-CertText 'csr.hint.customoid') 362 166 300 $fontSmall))
 
     $y += 202
+    $grpKu = New-Object System.Windows.Forms.GroupBox
+    $grpKu.Text = (Get-CertText 'csr.group.keyusage')
+    $grpKu.Location = New-Object System.Drawing.Point(10, $y)
+    $grpKu.Size = New-Object System.Drawing.Size(676, 124)
+    $tab1.Controls.Add($grpKu)
+
+    $script:Ctl.KuChecks = @{}
+    $kx = 12
+    $ky = 22
+    foreach ($name in $script:KeyUsageNames) {
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Text = (Get-CertText ('keyusage.' + $name))
+        $cb.Location = New-Object System.Drawing.Point($kx, $ky)
+        $cb.Size = New-Object System.Drawing.Size(214, 22)
+        $cb.Checked = $false
+        $cb.Tag = $name
+        $grpKu.Controls.Add($cb)
+        $script:Ctl.KuChecks[$name] = $cb
+        $ky += 26
+        if ($ky -gt 74) { $ky = 22; $kx += 220 }
+    }
+    $grpKu.Controls.Add((New-Hint (Get-CertText 'csr.hint.keyusage') 12 100 640 $fontSmall))
+
+    $y += 131
     $grpKey = New-Object System.Windows.Forms.GroupBox
     $grpKey.Text = (Get-CertText 'csr.group.key')
     $grpKey.Location = New-Object System.Drawing.Point(10, $y)
@@ -1787,6 +1854,9 @@ function Invoke-GuiSelfTest {
                 '2.5.29.17', [byte[]](New-SanExtensionDer -Entries @('dns=gui-selftest.example.com')), $false))
             $creq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
                 '2.5.29.37', [byte[]](New-EkuExtensionDer -Oids @('1.3.6.1.5.5.7.3.1')), $false))
+            # 密钥用法也要有, 否则续期回填那几项测不到
+            $creq.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509Extension]::new(
+                '2.5.29.15', [byte[]](New-KeyUsageExtensionDer -Usages @('digitalSignature', 'keyEncipherment')), $true))
             $signed = $creq.CreateSelfSigned([datetime]::UtcNow.AddDays(-1), [datetime]::UtcNow.AddDays(30))
         } catch {
             $sizes = 'mod=' + $parms.Modulus.Length + ' d=' + $parms.D.Length +
@@ -1933,6 +2003,40 @@ function Invoke-GuiSelfTest {
 
         Add-Result (@($batchResults | Where-Object { $_.Source -like '*server.key' }).Count -eq 0) `
                    'renew-batch: private key file is not treated as a certificate'
+
+        # ---- 11. 密钥用法: 勾选 -> 扩展 -> 回填 (新增功能) ----
+        Reset-CsrForm
+        $script:Ctl.KuChecks['digitalSignature'].Checked = $true
+        $script:Ctl.KuChecks['keyEncipherment'].Checked  = $true
+        $kus = @(Get-SelectedKeyUsages)
+        $kuHex = ((New-KeyUsageExtensionDer -Usages $kus) | ForEach-Object { $_.ToString('X2') }) -join ' '
+        Add-Result ($kus.Count -eq 2 -and $kuHex -eq '03 02 05 A0') `
+                   ('key usage: checkboxes map to bits (' + $kuHex + ')')
+
+        # 复用同一张自签证书: 回填时要把勾选恢复成证书里的两个位
+        $kuFillOk = $true
+        try { [void](Import-CertToCsrForm -Path $certPath) } catch { $kuFillOk = $false }
+        $kuChecked = @($script:KeyUsageNames | Where-Object { $script:Ctl.KuChecks[$_].Checked })
+        Add-Result ($kuFillOk -and $kuChecked.Count -eq 2 -and ($kuChecked -contains 'digitalSignature') -and
+                    ($kuChecked -contains 'keyEncipherment')) `
+                   ('key usage: form filled from cert (' + ($kuChecked -join ',') + ')')
+
+        # 选了密钥用法就必须走 .NET 后端 (certreq 写不了这个扩展), CSR 里要真有 2.5.29.15
+        $kuCsr = Join-Path $tmp 'ku.csr'
+        $script:Ctl.tbCN.Text = 'ku-selftest.example.com'
+        $script:Ctl.tbOut.Text = $kuCsr
+        $script:Ctl.cbPortable.Checked = $false
+        Invoke-GenerateCsr
+        $kuText = ''
+        if (Test-Path -LiteralPath $kuCsr) {
+            $kuBlock = @(Get-PemBlocks (Get-Content -LiteralPath $kuCsr -Raw))[0]
+            if ($kuBlock) { $kuText = Get-CsrSummaryText ([Convert]::FromBase64String($kuBlock.Base64)) }
+        }
+        Add-Result ($kuText -match '2\.5\.29\.15') 'key usage: generated CSR carries the extension'
+
+        Reset-CsrForm
+        $kuAfterReset = @($script:KeyUsageNames | Where-Object { $script:Ctl.KuChecks[$_].Checked })
+        Add-Result ($kuAfterReset.Count -eq 0) 'key usage: reset clears the checkboxes'
     } catch {
         Add-Result $false ('unexpected error: ' + $_.Exception.Message)
     } finally {

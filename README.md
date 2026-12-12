@@ -37,6 +37,18 @@ comparing public keys against every container on the machine.
   - `certreq` (default on Windows) — private key stays in the local key container.
   - `.NET` (**portable mode**) — the key is generated in-process and written to
     `<name>-key.pem`; nothing is written to any certificate store.
+
+  > `certreq`'s request file cannot express `KeyUsage`, so selecting key usage
+  > switches to the `.NET` backend and writes the private key to a file — the
+  > alternative would be a key stranded in a container for a CSR that quietly
+  > lost an extension.
+- **Key usage (new)** — on top of EKU, the CSR can carry `2.5.29.15`:
+  digitalSignature, contentCommitment, keyEncipherment, dataEncipherment,
+  keyAgreement, keyCertSign, cRLSign, encipherOnly, decipherOnly. Leave them all
+  unchecked and the extension is omitted (the issuer decides). Typical picks:
+  TLS server = digitalSignature + keyEncipherment; client auth = digitalSignature.
+  `encipherOnly` / `decipherOnly` are only valid together with `keyAgreement`,
+  and the tool enforces that instead of emitting a non-conforming extension.
 - **Renewal (new)** — point it at an issued `.cer` / `.pfx` and it decodes the
   subject, SAN, EKU, key size and signature hash, then either fills the request
   form or generates the renewal CSR directly. The certificate *is* the record of
@@ -100,11 +112,16 @@ There are two tabs: **Generate CSR** and **Merge / Split**. Use the
 **Language** menu to switch between 中文 and English — the window
 rebuilds immediately.
 
+The **Generate CSR** tab has a **Key Usage** group of checkboxes (none checked
+by default). Checking any of them writes `2.5.29.15` into the CSR; that switches
+generation to the `.NET` backend and also writes the private key to a file,
+because `certreq`'s request format cannot express this extension.
+
 The **Generate CSR** tab also has a **Fill from certificate (renewal)** button:
 pick an issued `.cer` / `.pfx` (PFX asks for its password) and the subject,
-SAN, EKU, key size and hash are filled in for you — then press *Generate CSR*
-as usual. Renewal issues a **fresh private key**; to keep the old key, use the
-**Merge / Split** tab instead.
+SAN, EKU, key usage, key size and hash are filled in for you — then press
+*Generate CSR* as usual. Renewal issues a **fresh private key**; to keep the old
+key, use the **Merge / Split** tab instead.
 
 The **Tools → Batch renew (whole folder)…** menu item does the same for a whole
 directory: pick the source folder and an output folder, and every certificate in
@@ -142,6 +159,8 @@ pwsh ./csrtool.ps1 --help
 | `serve` | interactive menu (default with no arguments) |
 
 Global options: `-Language zh|en`, `-Help`, `-Version`, `-Force`.
+`new-csr` and `renew` also take `-KeyUsage` (comma-separated bit names, or
+`none` to drop the extension).
 
 ### Examples
 
@@ -180,6 +199,14 @@ pwsh ./csrtool.ps1 renew-batch ./certs -Out ./renewed -Password 'change-me'
 
 # See what it would do first — nothing is written
 pwsh ./csrtool.ps1 renew-batch ./certs -Out ./renewed -DryRun
+
+# Key usage: a TLS server certificate is digitalSignature + keyEncipherment
+pwsh ./csrtool.ps1 new-csr -CN www.example.com -KeyUsage digitalSignature,keyEncipherment `
+     -KeyOut ./www.key -Out ./www.req
+
+# Change the key usage while renewing (everything else carries over); none drops it
+pwsh ./csrtool.ps1 renew -Cert ./issued.cer -KeyUsage digitalSignature `
+     -Out ./renewed.req -KeyOut ./renewed.key
 ```
 
 ## How the tricky parts work
@@ -195,6 +222,13 @@ OID=1.3.6.1.5.5.7.3.1
 `2.5.29.37 = "{text}A&{text}B"`, repeated `[Extensions]` lines, and
 `OID=A,B` all fail with different errors. SAN is the opposite: it *does* accept
 `&` joining. The two extensions are asymmetric — that asymmetry is a common trap.
+
+**Why KeyUsage needs the .NET backend.** `certreq`'s request file has no slot for
+`KeyUsage` — `[NewRequest] KeyUsage=0xA0` is silently ignored and
+`[Extensions] 2.5.29.15="{hex}..."` fails outright — so the extension can only be
+emitted by building the DER in code. Two details matter: the first content byte
+is bit7→bit0, and the trailing "unused bits" count must be exact
+(`digitalSignature+keyEncipherment` = `03 02 05 A0`, five padded zero bits).
 
 **Re-exportable PFX.** `RSACryptoServiceProvider` created without a named
 container produces a PFX whose private key cannot be exported again
